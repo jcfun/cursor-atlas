@@ -1,0 +1,131 @@
+# 光标图鉴 · Cursor Atlas 0.6.0
+
+面向 Windows 的鼠标启动器与鼠标指针皮肤管理工具。
+
+> **项目定位**：本项目由 **洛雨烟云** 开发，最初的出发点是为 B 站 UP 主 **闪电蘑菇** 制作一款好用的鼠标启动器；同时，它也兼顾其他鼠标皮肤的使用，可以浏览、导入并应用其他来源的鼠标皮肤。
+
+## 0. 项目身份、开发者声明与上游
+
+- 开发者：洛雨烟云（B 站 UID `497536938`，https://space.bilibili.com/497536938）
+- 皮肤来源作者：闪电蘑菇（B 站 UID `24615859`，https://space.bilibili.com/24615859）
+- 现阶段可用皮肤来源均属于闪电蘑菇；相关作品版权归原作者所有。
+- 开源仓库：**https://github.com/ly15285252659/cursor-atlas**（公开仓库，已推送 `main`）。配置位于 `cursor_atlas/project_info.py` 的 `REPOSITORY_URL`。
+- 夸克网盘目标位置与分享方式：**【待补充：网盘路径 / 分享方式】**。发布压缩包已生成为 `dist/CursorAtlas-0.6.0-win64.zip`，收到目标后才执行上传；当前未上传、未创建分享链接。
+
+首次启动（同一用户配置下没有确认记录）会在主界面显示模态「开发者声明」，文案来源 `project_info.DEVELOPER_STATEMENT`：欢迎语、开发者为洛雨烟云、初衷是为闪电蘑菇制作鼠标启动器、现阶段来源归属、兼顾其他皮肤、Star 邀请、署名。弹窗提供「★ 为开源仓库点个 Star」与「我已知晓」。
+
+- 「我已知晓」写入 `preferences.json` 的 `developer_notice_ack: true` 并关闭；后续启动不再弹。直接关闭窗口不写确认，下次仍会提示。
+- Star 按钮经 `webbrowser` 打开 GitHub 仓库；可通过 `CURSOR_ATLAS_REPOSITORY_URL` 临时覆盖。URL 仍为占位符时会在弹窗内明确提示。
+- 设置页显示洛雨烟云、闪电蘑菇两个 B 站主页入口，分别打开 UID `497536938`、`24615859` 的官方空间 URL；另有「开源仓库 · 点个 Star」和「检查更新」。
+
+### 更新检测接口
+
+- 唯一上游：`project_info.REPOSITORY_URL`，可用 `CURSOR_ATLAS_REPOSITORY_URL` 覆盖；`UPDATE_API_URL`（或 `CURSOR_ATLAS_UPDATE_API_URL`）可覆盖非标准 API。
+- GitHub：自动推导 `https://api.github.com/repos/<owner>/<repo>/releases/latest`；Gitee：`/api/v5/repos/<owner>/<repo>/releases/latest`；GitLab：`/api/v4/projects/<encoded>/releases?per_page=1`。
+- 读取 `tag_name`/`version`，与 `cursor_atlas.__version__` 按数值比较；返回 `update_available / up_to_date / unconfigured / error`、当前/最新版本、Release URL、说明、发布时间、来源地址。不自动下载或执行远端代码。
+- GitHub 自动查询最新 Release；若尚无 Release，自动回退读取仓库 Tags。设置页后台线程检查，显示「发现新版本 · 查看更新 / 已是最新 / 失败重试 / 地址待补充」；更新可点击打开上游仓库。
+- CLI 接口：`python run.py --check-update` 输出 JSON；可用/最新返回0，未配置或错误返回2。
+- 单元测试用注入 fetcher 验证新版本、最新、错误、GitHub/Gitee/GitLab URL 与身份 UID；未访问真实仓库（URL 缺失）。
+
+### 发布、Git 与跨电脑验证
+
+- 夸克网盘尚未上传：目标路径/分享方式待补充。已准备完整源码与 `dist/CursorAtlas-0.6.0-win64.zip`、桌面单文件版。
+- Git：已初始化并推送至公开仓库 https://github.com/ly15285252659/cursor-atlas；`.gitignore` 排除构建产物和安装包。
+- 跨电脑：详见交付说明；本机无法实际取得第二台独立硬件/Windows 环境，只做干净用户配置、不同目录的解压运行冒烟，结论限定为可移植性预检，不冒充实机跨电脑测试。
+
+---
+
+以下为 v0.5 起已实现的功能说明。
+
+v0.5 在 v0.4.1 三栏皮肤浏览器基础上加入全局字体档位、Windows 实际指针大小滑块、素材工作文件夹与索引缓存。
+
+## 1. 全局字体大小
+
+「设置」页顶部提供四档，点击立即重绘整个应用并写入 `preferences.json`：
+
+| 档位 | 缩放 | 12px 基准字号实际值 |
+|---|---:|---:|
+| 小 | 90% | 11px |
+| 标准 | 100% | 12px |
+| 大 | 115% | 14px |
+| 特大 | 130% | 16px |
+
+`ui_font()` 统一按全局倍率取整；主界面、网格卡片、右侧抽屉、设置、诊断、Toast、菜单、关于弹窗和完整方案详情都使用它。字体变化不重读素材、注册表或缓存，现有 `CatalogReport` 和扫描代数保持不变。固定几何区域已按大字体复核，卡片标题、作者、标签、顶栏和抽屉均不重叠。
+
+## 2. 真实鼠标大小调节
+
+- 范围 `32–96 px`，步长 `8 px`，全局设置，不按皮肤分别记忆；首次以 `HKCU\Control Panel\Cursors\CursorBaseSize` 当前值定位。
+- 右侧详情抽屉：舞台下方有「鼠标大小」滑块。拖动时
+  实时改变模拟场景中角色指针的显示尺寸，顶部数值联动；松开后按钮切换为「应用此皮肤 · 64px」或当前皮肤的「应用大小 · 80px」。
+- 双击卡片 / 「17 状态」打开的完整方案详情：原位置已删除「识别依据」及工业化说明，换为同一大小滑块与「应用此皮肤 / 应用大小」按钮；顶部与底部文案同步调整。
+- 拖动仅改变待应用预览值，不改系统。点击应用后 `apply_scheme(record, cursor_size)` 写入 17 个角色、方案名与 `CursorBaseSize`，调用 Windows `SystemParametersInfoW(0x2029, …, px, 3)` 立即改变真实指针大小，再回读校验。
+- 备份/撤销：`RegistrySnapshot` 现在同时捕获 `CursorBaseSize`。撤销恢复上一方案及其大小；首次应用前备份包含原始大小，恢复默认同时还原皮肤与大小。旧版缺少大小的备份会在下次应用前自动补充原大小字段。
+- 即使皮肤已经正在使用，只要滑块值不同于当前系统大小，仍可点击「应用大小」固定新尺寸。失败时回滚快照，滑块预览保留便于重试。
+
+## 3. 素材工作文件夹与启动缓存
+
+每次启动仍会同步工作区、校验轻量文件签名，但不再默认全量识别 ZIP。
+
+```text
+%LOCALAPPDATA%\CursorAtlas\
+├─ Library\                               # 原始 ZIP 归纳区，可直接用资源管理器打开
+│  ├─ windows鼠标指针\...\*.zip           # NTFS 硬链接，与原始文件共享数据块
+│  └─ 鼠标指针皮肤（订阅）\...\*.zip
+├─ Cache\
+│  └─ catalog-index-v1.pkl                # 版本化 CatalogReport 索引（含默认封面、视觉标签、卡片分组）
+├─ Schemes\<内容摘要>\...                 # 仅应用 ZIP 时生成的 17 个角色运行副本
+├─ preferences.json                       # 字体档位、收藏、最近使用、预览场景
+└─ original_cursor_backup.json            # 首次应用前自动生成
+```
+
+### 首次
+
+1. 枚举发现的素材根，把所有完整 `.zip` 以 NTFS 硬链接镜像到 `Library\<原目录名>\` 下；不复制 81 GB 原始数据块，不移动/改写桌面原文件，不纳入 `.qkdownloading`。
+2. 从工作区执行一次现有 `scan_catalog`：解析声明、归并副本、解码默认首帧和视觉标签。
+3. 将完整报告写入 `Cache\catalog-index-v1.pkl`；以后打开「设置 → 打开素材工作文件夹」或从详情「文件夹」直接查看归纳后的原始归档。
+
+当前素材：2810 个 ZIP 归档；Library 逻辑体积约 81 GB，实际不新增等量数据占用。
+
+### 后续
+
+1. 每次同步时复用已有硬链接，仅对新增/变更 ZIP 建立链接（同一 NTFS 卷硬链接失败才回退复制）。
+2. 计算已归纳源文件的轻量签名：相对路径、大小、修改时间；
+3. 签名与缓存一致时直接载入报告，并与当前 HKCU 方案名对账，只更新 active 标记，不重新扫描。
+4. 新下载、删除、替换 ZIP 或手动 F5「重新扫描并重建缓存」时全量重扫并替换缓存。当前实现为整表快照缓存，不是逐归档增量解析。
+
+实测本机稳定状态：151 张主图标卡、1269 个逻辑方案。
+
+| 场景 | 实测 |
+|---|---:|
+| 源码首次：硬链接同步 + 全量扫描 + 写缓存 | 21.50s（同步 1.92s，扫描内部 18.18s） |
+| 源码二次：缓存命中总耗时 | 2.37s（同步 0.40s，载入及对账 2.37s） |
+| 桌面单文件首次：启动到缓存生成完成 | 28.47s（含 onefile 解包） |
+| 桌面单文件二次：启动到窗口/CPU 稳定 | 5.59s，底部状态显示「缓存命中」 |
+| 缓存文件大小 | 335,833,212 字节 |
+
+## 4. 兼容与稳定
+
+- 识别、卡片归并、17 状态动画、搜索筛选排序、收藏、最近使用、导出分享、恢复默认等全部保留。
+- `scan_catalog()` 仍保持原只读接口供测试直接调用；工作区由 UI 的 `scan_workspace()` 驱动。
+- v0.4.1 悬停稳定性修复保留：无 Canvas 几何移动、统一鼠标样式。
+- 验证结束恢复原始 `SilverWolf Animated A`、`CursorBaseSize=48`、17/17 原始路径。最终工作区仅保留有意义的 `Library` 与 `Cache`，无测试偏好/备份/应用副本残留。
+
+## 5. 验证记录
+
+- 字体：小/标准/大/特大 的 12px 基准实际为 11/12/14/16，24px 基准为22/24/28/31；Entry 字体随动；`preferences.json` 写入档位；切换前后同一 report 对象与 generation。
+- 抽屉：模拟拖到 64px 时系统仍48；应用后 `Velina Ratio A Animated` 17 文件可用、系统 `CursorBaseSize=64`，Toast「已切换为 … · 鼠标大小 64px」。
+- 完整详情：`_draw_reasoning` 已删除；拖到80后按钮「应用大小 · 80px」；应用后皮肤不变、真实大小80；撤销恢复上一快照64，详情控件同步到64和「✓ 正在使用」；恢复默认回到 `SilverWolf Animated A`、48px、原始Arrow。
+- 原始备份 JSON 同时包含原始方案名、17 路径以及 `CursorBaseSize=[48,4]`。
+- 原有 `python -B -m unittest discover -s tests -v`：17 tests OK (skipped=1)。
+- 可选真实应用 `CURSOR_ATLAS_RUN_APPLY_TESTS=1 python -B -m unittest tests.test_apply_optin -v`：OK；结束后注册表48与原始A、应用数据清理。
+
+## 6. 构建与分发
+
+```powershell
+cd "C:\Users\ASUS\Desktop\可视化工作台开发\cursor-atlas"
+powershell -NoProfile -ExecutionPolicy Bypass -File packaging/build.ps1
+```
+
+`build.ps1` 生成 onedir 与 `dist\CursorAtlas-0.5.0-win64.zip`。桌面部署使用相同入口、图标、版本资源的 PyInstaller `--onefile --windowed` 构建，复制为 `桌面\光标图鉴.exe`，快捷方式 `桌面\光标图鉴.lnk` 指向该文件。首次运行生成 `Library`、`Cache`；之后直接命中缓存。
+
+依赖：Python 3.11、Tkinter、Pillow、NumPy；PyInstaller 仅构建期使用。Windows 指针实际大小调节使用 `SystemParametersInfoW(0x2029)`（Windows 11 设置面板同款未文档化动作）；最小支持目标为本机 Windows 11。若未来系统移除该动作，回退方案是仅写 `CursorBaseSize` 并提示重新登录，但实时生效无法保证。

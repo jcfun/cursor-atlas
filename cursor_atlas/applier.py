@@ -11,6 +11,7 @@ import sys
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from .models import ApplyError, ROLE_ORDER, SchemeRecord, SchemeVariant
@@ -367,3 +368,29 @@ def undo_apply(result: ApplyResult) -> None:
     if result.previous is None:
         raise ApplyError("没有可恢复的上一方案")
     restore_snapshot(result.previous)
+
+
+def enforce_locked_cursor(scheme_name: str, cursor_size: int, roles: dict[str, str]) -> None:
+    target_size = int(cursor_size)
+    if target_size < CURSOR_SIZE_MIN or target_size > CURSOR_SIZE_MAX or (target_size - CURSOR_SIZE_MIN) % CURSOR_SIZE_STEP:
+        raise ApplyError(f"锁定记录中的鼠标大小无效：{target_size}px")
+    if not str(scheme_name).strip():
+        raise ApplyError("锁定记录缺少方案名称")
+    targets = {role: str(roles.get(role, "")) for role in ROLE_ORDER}
+    missing = [f"{role}：{path or '未记录'}" for role, path in targets.items() if not path or not os.path.isfile(path)]
+    if missing:
+        raise ApplyError(f"已锁定的光标文件不存在，无法恢复：{missing[0]}")
+    previous = _capture_registry("")
+    previous.scheme_name = str(previous.values.get("", ("", 0))[0])
+    previous.registrations[scheme_name] = _registration_state(scheme_name)
+    try:
+        _write_registry(SimpleNamespace(scheme_name=scheme_name), targets, target_size)
+    except BaseException as exc:
+        rollback_error = ""
+        try:
+            restore_snapshot(previous)
+        except BaseException as rollback_exc:
+            rollback_error = f"；回滚也失败：{rollback_exc}"
+        if isinstance(exc, KeyboardInterrupt):
+            raise
+        raise ApplyError(f"恢复锁定光标失败：{exc}{rollback_error}") from exc

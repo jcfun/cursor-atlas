@@ -24,7 +24,26 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--view", choices=("half", "full"), default="half", help="启动窗口：half 半屏 / full 全屏")
     parser.add_argument("--version", action="version", version=f"Cursor Atlas {__version__}")
     parser.add_argument("--check-update", action="store_true", help="向上游开源仓库查询最新 Release，并输出 JSON")
+    parser.add_argument("--enforce-lock", action="store_true", help="恢复已锁定的光标样式与大小后退出")
+    parser.add_argument("--lock-guard", action="store_true", help="登录后在后台守护已锁定的光标设置")
     args = parser.parse_args(argv)
+
+    if args.enforce_lock or args.lock_guard:
+        from cursor_atlas.lock_state import enforce_if_locked, guard_forever, read_lock
+        lock = read_lock()
+        if not lock.locked:
+            return 2 if lock.error else 0
+        try:
+            enforce_if_locked(lock)
+            if args.lock_guard:
+                return guard_forever()
+            return 0
+        except BaseException as exc:
+            if isinstance(exc, KeyboardInterrupt):
+                raise
+            if sys.stderr is not None:
+                print(f"恢复锁定光标失败：{exc}", file=sys.stderr)
+            return 2
 
     if args.check_update:
         from dataclasses import asdict

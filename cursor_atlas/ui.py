@@ -32,7 +32,9 @@ from .project_info import (
     DEVELOPER_STATEMENT_SIGNATURE, DEVELOPER_STATEMENT_TITLE, SKIN_AUTHOR_BILI_UID,
     SKIN_AUTHOR_BILI_URL, SKIN_AUTHOR_NAME, repository_configured, repository_url,
 )
+from .lock_state import CursorLock, clear_lock, enforce_if_locked, read_lock, register_startup_guard, remove_startup_guard, save_lock, startup_guard_command, guard_command
 from .updater import UpdateResult, api_endpoint, check_for_update
+from .win_cursors import read_active_cursors
 from .catalog import EDITION_LABELS, discover_roots, scan_catalog
 from .ani import load_animation, parse_cursor
 from .models import (
@@ -512,6 +514,10 @@ class CursorAtlasApp:
         self._update_checking = False
         self._update_result: UpdateResult | None = None
         self._developer_notice_ack = False
+        self._lock = CursorLock()
+        self._lock_error = ""
+        self._lock_watchdog_job: str | None = None
+        self._lock_after_apply: tuple[str, int] | None = None
         self._resize_job: str | None = None
         self._poll_job: str | None = None
         self._loading_target = ""
@@ -570,6 +576,18 @@ class CursorAtlasApp:
         self._drawer_slide_offset = 0
         self._stage_parsed: Any = None
         self._load_prefs()
+        self._lock = read_lock()
+        self._lock_error = self._lock.error
+        if self._lock.locked:
+            try:
+                enforce_if_locked(self._lock)
+                register_startup_guard()
+                self._cursor_size = current_cursor_size()
+                self._cursor_size_preview = self._cursor_size
+            except BaseException as exc:
+                if isinstance(exc, KeyboardInterrupt):
+                    raise
+                self._lock_error = str(exc)
 
         self.root.title("光标图鉴 · Cursor Atlas")
         self.root.configure(bg=self.theme.bg)
@@ -606,6 +624,7 @@ class CursorAtlasApp:
         self.start_scan(requested)
         if not self._developer_notice_ack:
             self.root.after(320, self._maybe_show_developer_notice)
+        self._lock_watchdog_job = self.root.after(1000, self._lock_watchdog)
 
     def _prefs_file(self) -> Path:
         local = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
@@ -754,7 +773,7 @@ class CursorAtlasApp:
         values = set(tags)
         if "search_box" in values:
             return "xterm"
-        prefixes = ("card_", "apply_", "nav_", "filter_", "author_card_", "setact_", "recent_", "fav_", "states_", "folder_", "export_", "scene_", "drawer_apply_", "drawer_size", "fontpreset_")
+        prefixes = ("card_", "apply_", "nav_", "filter_", "author_card_", "setact_", "recent_", "fav_", "states_", "folder_", "export_", "scene_", "drawer_apply_", "drawer_size", "drawer_lock", "fontpreset_")
         exact = {"theme_toggle", "window_button", "sort_button", "drawer_close", "default_restore", "tech_toggle", "status_toggle", "clear_filters", "retry_scan"}
         if values.intersection(exact) or any(tag.startswith(prefixes) for tag in values):
             return "hand2"
@@ -932,6 +951,8 @@ class CursorAtlasApp:
                     self._recent = [x for x in self._recent if x != name]
                     self._recent.insert(0, name)
                     self._recent = self._recent[:5]
+                    if self._lock.locked and self._lock_error and self._toast is None:
+                        self._set_toast("error", f"锁定恢复异常：{self._lock_error}", 8000)
                     self._render_report(report)
         except queue.Empty:
             pass
@@ -963,6 +984,7 @@ class CursorAtlasApp:
         self._stop_spinner()
         self._cancel_job("_toast_job")
         self._cancel_job("_poll_job")
+        self._cancel_job("_lock_watchdog_job")
         try:
             self.root.destroy()
         except tk.TclError:
@@ -1241,6 +1263,8 @@ class CursorAtlasApp:
         return CURSOR_SIZE_MIN + max(0, min(steps, index)) * CURSOR_SIZE_STEP
 
     def _set_cursor_size_preview(self, value: float, redraw_drawer: bool = True) -> None:
+        if self._lock.locked:
+            return
         snapped = self._snap_cursor_size(value)
         if snapped == self._cursor_size_preview:
             return
@@ -1268,6 +1292,91 @@ class CursorAtlasApp:
         self._size_dragging = False
         if self.report is not None and self._selected_card_uid is not None:
             self._render_report(self.report)
+
+    def _lock_current(self, record: SchemeRecord, cursor_size: int) -> None:
+        try:
+            current = read_active_cursors()
+            if current.scheme_name != record.scheme_name:
+                raise OSError(f"当前系统方案为 {current.scheme_name}，与所选 {record.scheme_name} 不一致")
+            roles = {role: path for role, path in current.roles_existing.items() if path}
+            if len(roles) != 17:
+                raise OSError(f"当前方案只有 {len(roles)}/17 个角色，无法锁定")
+            self._lock = save_lock(record.scheme_name, cursor_size, roles)
+            try:
+                register_startup_guard()
+            except OSError as exc:
+                self._lock_error = f"开机守护注册失败：{exc}"
+                self._set_toast("error", f"已保存锁定，但系统登录守护注册失败：{exc}", 8000)
+            else:
+                self._lock_error = ""
+                self._set_toast("success", f"已锁定 {record.scheme_name} · {cursor_size}px；休眠或重启后自动恢复", 6000)
+            self._cursor_size = current_cursor_size()
+            self._cursor_size_preview = self._cursor_size
+        except (OSError, ValueError, KeyError) as exc:
+            self._set_toast("error", f"锁定失败：{exc}", 7000)
+        if self.report is not None:
+            self._render_report(self.report)
+        self._sync_detail_window()
+
+    def _unlock_current(self) -> None:
+        clear_lock()
+        remove_startup_guard()
+        self._lock = CursorLock()
+        self._lock_error = ""
+        self._cursor_size = current_cursor_size()
+        self._cursor_size_preview = self._cursor_size
+        self._set_toast("info", "已解除锁定，可以继续更换皮肤和调整大小。", 4500)
+        if self.report is not None:
+            self._render_report(self.report)
+        self._sync_detail_window()
+
+    def _toggle_lock_for(self, record: SchemeRecord, cursor_size: int | None = None) -> None:
+        if self._applying:
+            return
+        if self._lock.locked:
+            self._unlock_current()
+            return
+        target_size = self._cursor_size_preview if cursor_size is None else int(cursor_size)
+        self._cursor_size = current_cursor_size()
+        if record.is_active and target_size == self._cursor_size:
+            self._lock_current(record, target_size)
+            return
+        self._lock_after_apply = (record.scheme_name, target_size)
+        self.request_apply(record, target_size)
+
+    def _toggle_current_lock_from_settings(self, _event: Any = None) -> None:
+        if self._applying or self.report is None:
+            return
+        if self._lock.locked:
+            self._unlock_current()
+        else:
+            self._cursor_size = current_cursor_size()
+            self._lock_current(self.report.active, self._cursor_size)
+
+    def _lock_watchdog(self) -> None:
+        self._lock_watchdog_job = None
+        if self._lock.locked and not self._applying and self._lock_after_apply is None:
+            try:
+                restored = enforce_if_locked(self._lock)
+                if restored:
+                    self._lock_error = ""
+                    self._cursor_size = current_cursor_size()
+                    self._cursor_size_preview = self._cursor_size
+                    self._set_toast("success", f"检测到光标被系统重置，已恢复锁定：{self._lock.scheme_name} · {self._lock.cursor_size}px", 5000)
+                    if self.report is not None:
+                        self._render_report(self.report)
+                    self._sync_detail_window()
+            except BaseException as exc:
+                if isinstance(exc, KeyboardInterrupt):
+                    raise
+                message = str(exc)
+                if message != self._lock_error:
+                    self._lock_error = message
+                    self._set_toast("error", f"锁定恢复失败：{message}", 8000)
+                    if self.report is not None:
+                        self._render_report(self.report)
+        if self.root.winfo_exists():
+            self._lock_watchdog_job = self.root.after(1000, self._lock_watchdog)
 
     def _update_drawer_size_controls(self) -> None:
         if not self._drawer_size_items:
@@ -1408,6 +1517,11 @@ class CursorAtlasApp:
 
     def request_apply(self, record: SchemeRecord, cursor_size: int | None = None) -> None:
         target_size = self._cursor_size if cursor_size is None else int(cursor_size)
+        if self._lock.locked:
+            self._set_toast("info", "当前样式与大小已锁定；请先点击“解除锁定”再更换。", 4500)
+            if self.report is not None:
+                self._render_report(self.report)
+            return
         if self._applying or self.report is None or (record.is_active and target_size == self._cursor_size):
             return
         self._close_popup()
@@ -1435,10 +1549,12 @@ class CursorAtlasApp:
         if self.report is None:
             return
         if error is not None or result is None:
+            self._lock_after_apply = None
             self._cursor_size = current_cursor_size()
             self._cursor_size_preview = self._cursor_size
             self._set_toast("error", f"应用失败：{error}", 8000)
         elif result.already_active:
+            self._lock_after_apply = None
             self._cursor_size = current_cursor_size()
             self._cursor_size_preview = self._cursor_size
             self._set_toast("info", result.message)
@@ -1459,10 +1575,21 @@ class CursorAtlasApp:
             self._cursor_size = current_cursor_size()
             self._cursor_size_preview = self._cursor_size
             self._set_toast("success", f"已切换为 {applied.scheme_name} · 鼠标大小 {self._cursor_size}px", 4800)
+            if self._lock_after_apply is not None:
+                pending_name, pending_size = self._lock_after_apply
+                self._lock_after_apply = None
+                if pending_name == applied.scheme_name and pending_size == self._cursor_size:
+                    self._lock_current(applied, self._cursor_size)
+                    return
         self._render_report(self.report)
         self._sync_detail_window()
 
     def undo_last_apply(self) -> None:
+        if self._lock.locked:
+            self._set_toast("info", "当前样式与大小已锁定；请先解除锁定。", 4500)
+            if self.report is not None:
+                self._render_report(self.report)
+            return
         if self._applying or self.report is None or self._last_apply is None or self._last_apply.previous is None:
             return
         previous_result = self._last_apply
@@ -1516,6 +1643,11 @@ class CursorAtlasApp:
         self._sync_detail_window()
 
     def request_restore_default(self, _event: Any = None) -> None:
+        if self._lock.locked:
+            self._set_toast("info", "当前样式与大小已锁定；请先解除锁定，再恢复默认光标。", 4500)
+            if self.report is not None:
+                self._render_report(self.report)
+            return
         if self._applying or self.report is None:
             return
         if not has_default_backup():
@@ -2038,7 +2170,12 @@ class CursorAtlasApp:
             else:
                 update_title, update_desc = "检查更新（仓库地址待补充）", result.message
         repo_desc = repository_url() if repository_configured() else "仓库 URL 待补充：请在 project_info.py 配置上游地址"
+        if self._lock.locked:
+            lock_title, lock_desc = "解除鼠标锁定", f"已锁定 {self._lock.scheme_name} · {self._lock.cursor_size}px · 休眠/重启自动恢复"
+        else:
+            lock_title, lock_desc = "锁定当前鼠标样式与大小", f"当前 {self.report.active.scheme_name} · {current_cursor_size()}px · 重启与休眠后保持"
         actions = [
+            (lock_title, lock_desc, self._toggle_current_lock_from_settings),
             (f"{DEVELOPER_NAME} · B 站主页", f"项目开发者 · UID {DEVELOPER_BILI_UID} · 点击前往空间", self._open_developer_bili),
             (f"{SKIN_AUTHOR_NAME} · B 站主页", f"皮肤来源作者 · UID {SKIN_AUTHOR_BILI_UID} · 点击前往空间", self._open_skin_author_bili),
             ("开源仓库 · 点个 Star ★", repo_desc, self._open_repository_link),
@@ -2233,6 +2370,8 @@ class CursorAtlasApp:
         y += 8
         self._draw_drawer_cta(record, ix, y, sw, 48)
         y += 48 + 12
+        self._draw_drawer_lock(record, ix, y, sw, 40)
+        y += 40 + 10
         self._draw_drawer_actions(card, record, ix, y, sw, 34)
         y += 34 + 12
         if has_default_backup():
@@ -2283,6 +2422,8 @@ class CursorAtlasApp:
         busy = self._applying and self._apply_target == record.uid
         if busy:
             label, fg, bg, outline = "◐ 正在应用中…", p.accent_text, p.accent_dark, p.accent_line
+        elif self._lock.locked and not record.is_active:
+            label, fg, bg, outline = "已锁定当前样式 · 请先解锁", p.green, p.green_dark, p.green
         elif record.is_active and self._cursor_size_preview == self._cursor_size:
             label, fg, bg, outline = "✓ 正在使用中", p.green, p.green_dark, p.green
         elif self._applying:
@@ -2291,10 +2432,27 @@ class CursorAtlasApp:
             label, fg, bg, outline = ("应用大小" if record.is_active else "应用此皮肤") + f" · {self._cursor_size_preview}px", p.on_accent, p.accent, p.accent
         shape = rounded(c, x, y, x + w, y + h, 24, fill=bg, outline=outline, width=1, tags=(tag,))
         self._cta_text_id = c.create_text(x + w / 2, y + h / 2, text=label, font=ui_font(13, "bold"), fill=fg, tags=(tag,))
-        if (not record.is_active or self._cursor_size_preview != self._cursor_size) and not self._applying:
+        if (not record.is_active or self._cursor_size_preview != self._cursor_size) and not self._applying and not self._lock.locked:
             c.tag_bind(tag, "<Button-1>", lambda _e, rec=record: self.request_apply(rec, self._cursor_size_preview))
             c.tag_bind(tag, "<Enter>", lambda _e, s=shape: (c.itemconfigure(s, outline=p.text, width=2), c.configure(cursor="hand2")))
             c.tag_bind(tag, "<Leave>", lambda _e, s=shape: (c.itemconfigure(s, outline=outline, width=1), c.configure(cursor="")))
+
+    def _draw_drawer_lock(self, record: SchemeRecord, x: float, y: float, w: float, h: float) -> None:
+        c, p = self.canvas, self.theme
+        tag = "drawer_lock"
+        locked = self._lock.locked
+        if self._applying:
+            label, fg, bg, outline = "请稍候…", p.faint, p.panel_hover, p.border
+        elif locked:
+            label, fg, bg, outline = f"已锁定 {self._lock.cursor_size}px · 点击解锁", p.green, p.green_dark, p.green
+        else:
+            label, fg, bg, outline = "锁定当前样式与大小 · 重启后保持", p.accent_text, p.accent_dark, p.accent_line
+        shape = rounded(c, x, y, x + w, y + h, h / 2, fill=bg, outline=outline, width=1, tags=(tag,))
+        c.create_text(x + w / 2, y + h / 2, text=clip_text(label, ui_font(11, "bold"), int(w - 24)), font=ui_font(11, "bold"), fill=fg, tags=(tag,))
+        if not self._applying:
+            c.tag_bind(tag, "<Button-1>", lambda _e, rec=record: self._toggle_lock_for(rec, self._cursor_size_preview))
+            c.tag_bind(tag, "<Enter>", lambda _e, s=shape: (c.itemconfigure(s, outline=p.text, width=2), c.configure(cursor="hand2")))
+            c.tag_bind(tag, "<Leave>", lambda _e, s=shape, o=outline: (c.itemconfigure(s, outline=o, width=1), c.configure(cursor="")))
 
     def _draw_drawer_actions(self, card: SkinCard, record: SchemeRecord, x: float, y: float, w: float, h: float) -> None:
         c, p = self.canvas, self.theme
@@ -2630,7 +2788,7 @@ class DetailWindow:
         preview = self.app._cursor_size_preview
         value_id = c.create_text(x1 + 24, y1 + 62, text=f"{preview} px", font=ui_font(24, "bold"), fill=p.accent, anchor="w")
         c.create_text(x1 + 24, y1 + 103, text=f"拖动预览 · {CURSOR_SIZE_MIN}–{CURSOR_SIZE_MAX} px", font=ui_font(10), fill=p.dim, anchor="w")
-        tx1, tx2, ty = x1 + 260, x2 - 250, y1 + 57
+        tx1, tx2, ty = x1 + 260, x2 - 434, y1 + 57
         self._d_size_x1, self._d_size_x2 = tx1, tx2
         tag = "detail_size_slider"
         c.create_line(tx1, ty, tx2, ty, width=7, capstyle="round", fill=p.border_strong, tags=(tag,))
@@ -2642,12 +2800,17 @@ class DetailWindow:
         for sequence, handler in (("<Button-1>", self._detail_size_press), ("<B1-Motion>", self._detail_size_motion), ("<ButtonRelease-1>", self._detail_size_release)):
             c.tag_bind(tag, sequence, handler)
         bx2 = x2 - 24
-        bx1 = bx2 - 206
+        bx1 = bx2 - 190
         apply_tag = "detail_apply"
         apply_shape = rounded(c, bx1, y1 + 41, bx2, y1 + 91, 25, fill=p.accent, outline=p.accent, width=1, tags=(apply_tag,))
         apply_text = c.create_text((bx1 + bx2) / 2, y1 + 66, text="", font=ui_font(12, "bold"), fill=p.on_accent, tags=(apply_tag,))
         c.tag_bind(apply_tag, "<Button-1>", lambda _e: self._detail_apply_click())
-        self._detail_size_items = {"fill": fill_id, "thumb": thumb_id, "value": value_id, "y": ty, "apply_shape": apply_shape, "apply_text": apply_text}
+        lock_tag = "detail_lock"
+        lock_bx2, lock_bx1 = bx1 - 10, bx1 - 10 - 190
+        lock_shape = rounded(c, lock_bx1, y1 + 41, lock_bx2, y1 + 91, 25, fill=p.accent_dark, outline=p.accent_line, width=1, tags=(lock_tag,))
+        lock_text = c.create_text((lock_bx1 + lock_bx2) / 2, y1 + 66, text="", font=ui_font(11, "bold"), fill=p.accent_text, tags=(lock_tag,))
+        c.tag_bind(lock_tag, "<Button-1>", lambda _e: self.app._toggle_lock_for(record, self.app._cursor_size_preview))
+        self._detail_size_items = {"fill": fill_id, "thumb": thumb_id, "value": value_id, "y": ty, "apply_shape": apply_shape, "apply_text": apply_text, "lock_shape": lock_shape, "lock_text": lock_text}
         self._update_detail_controls()
         return y2 + 28
 
@@ -2658,6 +2821,8 @@ class DetailWindow:
         return self.app._snap_cursor_size(CURSOR_SIZE_MIN + ratio * (CURSOR_SIZE_MAX - CURSOR_SIZE_MIN))
 
     def _detail_size_press(self, event: Any) -> None:
+        if self.app._lock.locked:
+            return
         self._d_size_dragging = True
         self.canvas.configure(cursor="hand2")
         self._detail_set_size(self._detail_value_from_x(event.x))
@@ -2695,17 +2860,28 @@ class DetailWindow:
                 label, fg, bg, outline = "正在应用中…", p.accent_text, p.accent_dark, p.accent_line
             elif self.app._applying:
                 label, fg, bg, outline = "请稍候…", p.faint, p.panel_hover, p.border
+            elif self.app._lock.locked and not record.is_active:
+                label, fg, bg, outline = "已锁定 · 请先解锁", p.green, p.green_dark, p.green
+            elif self.app._lock.locked:
+                label, fg, bg, outline = "✓ 已锁定使用中", p.green, p.green_dark, p.green
             elif record.is_active and preview == self.app._cursor_size:
                 label, fg, bg, outline = "✓ 正在使用", p.green, p.green_dark, p.green
             else:
                 label, fg, bg, outline = ("应用大小" if record.is_active else "应用此皮肤") + f" · {preview}px", p.on_accent, p.accent, p.accent
             c.itemconfigure(self._detail_size_items["apply_shape"], fill=bg, outline=outline)
             c.itemconfigure(self._detail_size_items["apply_text"], text=label, fill=fg)
+            locked = self.app._lock.locked
+            llabel = "已锁定 · 点击解锁" if locked else "锁定样式与大小"
+            c.itemconfigure(self._detail_size_items["lock_shape"], fill=p.green_dark if locked else p.accent_dark, outline=p.green if locked else p.accent_line)
+            c.itemconfigure(self._detail_size_items["lock_text"], text=llabel, fill=p.green if locked else p.accent_text)
         except (tk.TclError, KeyError):
             pass
 
     def _detail_apply_click(self) -> None:
         if self.record is None or self.app._applying:
+            return
+        if self.app._lock.locked:
+            self.app._set_toast("info", "当前样式与大小已锁定；请先点击“解除锁定”。", 4500)
             return
         if self.record.is_active and self.app._cursor_size_preview == self.app._cursor_size:
             return

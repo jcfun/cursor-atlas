@@ -1,0 +1,212 @@
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from cursor_atlas import ui
+
+
+class FontScaleOptionsTest(unittest.TestCase):
+    def test_options_range_and_steps(self) -> None:
+        self.assertEqual(ui.FONT_PERCENT_OPTIONS, (90, 100, 125, 150, 175, 200, 225, 250))
+        self.assertEqual(ui.FONT_PERCENT_OPTIONS[0], ui.FONT_PERCENT_MIN)
+        self.assertEqual(ui.FONT_PERCENT_OPTIONS[-1], ui.FONT_PERCENT_MAX)
+        for previous, current in zip(ui.FONT_PERCENT_OPTIONS[1:], ui.FONT_PERCENT_OPTIONS[2:]):
+            self.assertEqual(current - previous, ui.FONT_PERCENT_STEP)
+
+    def test_snap_clamps_and_maps_legacy_presets(self) -> None:
+        self.assertEqual(ui.snap_font_percent(10), 90)
+        self.assertEqual(ui.snap_font_percent(90), 90)
+        self.assertEqual(ui.snap_font_percent(100), 100)
+        self.assertEqual(ui.snap_font_percent(115), 125)
+        self.assertEqual(ui.snap_font_percent(130), 125)
+        self.assertEqual(ui.snap_font_percent(250), 250)
+        self.assertEqual(ui.snap_font_percent(999), 250)
+        self.assertEqual(ui.snap_font_percent("bad"), 100)
+        for key, value in (("small", 90), ("standard", 100), ("large", 125), ("huge", 125)):
+            self.assertEqual(ui.CursorAtlasApp._load_font_percent({"font_preset": key}), value)
+        self.assertEqual(ui.CursorAtlasApp._load_font_percent({"font_percent": 200}), 200)
+        self.assertEqual(ui.CursorAtlasApp._load_font_percent({"font_scale": 1.5}), 150)
+        self.assertEqual(ui.CursorAtlasApp._load_font_percent({}), 100)
+
+    def test_scale_applies_up_to_250_percent_and_clamps(self) -> None:
+        try:
+            ui.set_font_scale(2.5)
+            self.assertEqual(ui.ui_font(12), (ui.FONT_UI, -30, "normal"))
+            ui.set_font_scale(0.9)
+            self.assertEqual(ui.ui_font(12), (ui.FONT_UI, -11, "normal"))
+            ui.set_font_scale(9.0)
+            self.assertEqual(ui._FONT_SCALE, 2.5)
+            ui.set_font_scale(0.1)
+            self.assertEqual(ui._FONT_SCALE, 0.9)
+        finally:
+            ui.set_font_scale(1.0)
+
+
+class FontLayoutTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        import tkinter as tk
+
+        try:
+            cls.root = tk.Tk()
+            cls.root.withdraw()
+        except tk.TclError as exc:  # 无显示环境下跳过界面度量测试
+            raise unittest.SkipTest(f"Tk 不可用：{exc}") from exc
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.root.destroy()
+
+    def _app(self) -> "ui.CursorAtlasApp":
+        app = object.__new__(ui.CursorAtlasApp)
+        app.width = 1264
+        app.height = 1349
+        app._nav = "all"
+        app._sort = "recent"
+        app.theme_name = "dark"
+        app._font_percent = 250
+        app._topbar_height = ui.CursorAtlasApp.TOPBAR_H
+        return app
+
+    def test_topbar_reflows_and_controls_do_not_overlap(self) -> None:
+        try:
+            ui.set_font_scale(2.5)
+            app = self._app()
+            layout = app._topbar_layout(None)
+            self.assertGreater(layout["height"], ui.CursorAtlasApp.TOPBAR_H)
+            controls = layout["controls"]
+            sort_x, _, sort_w, _ = controls["sort"]
+            theme_x, _, theme_w, _ = controls["theme"]
+            win_x, _, _, _ = controls["window"]
+            self.assertLessEqual(sort_x + sort_w, theme_x)
+            self.assertLessEqual(theme_x + theme_w, win_x)
+            sx, sy, sw, sh = layout["search"]
+            self.assertGreaterEqual(sy, controls["window"][1] + controls["window"][3])
+            self.assertGreaterEqual(sx, app.sidebar_w)
+            last_x = max((fx + fw for _, _, fx, _, fw, _ in layout["chips"]), default=sx + sw)
+            self.assertLessEqual(last_x, app.width - 18)
+        finally:
+            ui.set_font_scale(1.0)
+
+    def test_sidebar_label_clears_icon_column(self) -> None:
+        try:
+            ui.set_font_scale(2.5)
+            app = self._app()
+            icon_w = max(ui.text_width(g, ui.ui_font(13, "bold")) for g in ui._NAV_ICONS)
+            label_x = app._nav_label_x()
+            self.assertGreaterEqual(label_x, 30 + icon_w + 8)
+            self.assertGreater(app.sidebar_w, label_x)
+        finally:
+            ui.set_font_scale(1.0)
+
+    def test_drawer_and_topbar_scale_with_font(self) -> None:
+        try:
+            ui.set_font_scale(1.0)
+            app = self._app()
+            base_drawer, base_sidebar = app.drawer_w, app.sidebar_w
+            ui.set_font_scale(2.5)
+            self.assertGreater(app.drawer_w, base_drawer)
+            self.assertGreaterEqual(app.sidebar_w, base_sidebar)
+        finally:
+            ui.set_font_scale(1.0)
+
+
+class SearchHintAndWindowGeometryTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        import tkinter as tk
+
+        try:
+            cls.root = tk.Tk()
+            cls.root.withdraw()
+        except tk.TclError as exc:  # 无显示环境下跳过界面度量测试
+            raise unittest.SkipTest(f"Tk 不可用：{exc}") from exc
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.root.destroy()
+
+    def _app(self, width: int = 1264) -> "ui.CursorAtlasApp":
+        app = object.__new__(ui.CursorAtlasApp)
+        app.width = width
+        app.height = 1349
+        app._nav = "all"
+        app._sort = "recent"
+        app.theme_name = "dark"
+        app._font_percent = 250
+        app._topbar_height = ui.CursorAtlasApp.TOPBAR_H
+        return app
+
+    @staticmethod
+    def _entry_width(layout: dict) -> float:
+        sx, _sy, sw, sh = layout["search"]
+        icon = max(9.0, min(12.0, sh * 0.3, sw * 0.22))
+        ix = sx + max(10.0, min(15.0, sh * 0.36))
+        return max(32.0, sx + sw - (ix + icon + 10) - 12)
+
+    def test_search_hint_is_not_clipped_at_any_font_scale(self) -> None:
+        try:
+            for width in (1264, 1600):
+                for percent in (100, 150, 200, 250):
+                    ui.set_font_scale(percent / 100.0)
+                    app = self._app(width)
+                    layout = app._topbar_layout(None)
+                    entry_w = self._entry_width(layout)
+                    font = layout["fonts"]["search"]
+                    hint = app._fit_search_hint(entry_w, font)
+                    self.assertEqual(hint, app.SEARCH_HINT, f"{percent}% @ {width}px")
+                    self.assertLessEqual(ui.text_width(hint, font) + 4.0, entry_w)
+        finally:
+            ui.set_font_scale(1.0)
+
+    def test_search_hint_degrades_when_entry_is_narrow(self) -> None:
+        try:
+            ui.set_font_scale(2.5)
+            app = self._app()
+            font = ui.ui_font(11)
+            shortest = app._fit_search_hint(60.0, font)
+            self.assertIn(shortest, ("搜索皮肤…", "搜索…"))
+            shortened = app._fit_search_hint(ui.text_width("搜索皮肤…", font) + 6.0, font)
+            self.assertEqual(shortened, "搜索皮肤…")
+        finally:
+            ui.set_font_scale(1.0)
+
+    def test_parse_geometry_and_saved_validation(self) -> None:
+        self.assertEqual(ui.parse_geometry("1264x1349+100+50"), (100, 50, 1264, 1349))
+        self.assertEqual(ui.parse_geometry("900x700+-10+-20"), (-10, -20, 900, 700))
+        self.assertEqual(ui.parse_geometry("900x700-10-20"), (-10, -20, 900, 700))
+        self.assertIsNone(ui.parse_geometry("bad"))
+        self.assertIsNone(ui.parse_geometry(""))
+        saved = ui.CursorAtlasApp._parse_saved_geometry({"x": 10, "y": 20, "w": 1300, "h": 900, "zoomed": True})
+        self.assertEqual(saved, {"x": 10, "y": 20, "w": 1300, "h": 900, "zoomed": True})
+        self.assertIsNone(ui.CursorAtlasApp._parse_saved_geometry({"x": 10, "y": 20, "w": 10, "h": 900}))
+        self.assertIsNone(ui.CursorAtlasApp._parse_saved_geometry("nope"))
+        self.assertIsNone(ui.CursorAtlasApp._parse_saved_geometry({"x": "a", "y": 0, "w": 1200, "h": 800}))
+
+    def test_clamp_window_rect_keeps_window_reachable(self) -> None:
+        x, y, w, h = ui.clamp_window_rect(self.root, 99999, 99999, 800, 500, 1180, 700)
+        self.assertEqual((w, h), (1180, 700))
+        vx, vy, vw, vh = ui.virtual_screen(self.root)
+        self.assertLessEqual(x, vx + vw - 160)
+        self.assertLessEqual(y, vy + vh - 60)
+        self.assertGreaterEqual(x, vx - w + 160)
+        self.assertGreaterEqual(y, vy)
+        x, y, w, h = ui.clamp_window_rect(self.root, -5000, -5000, 1400, 900, 1180, 700)
+        self.assertGreaterEqual(y, vy)
+        self.assertGreaterEqual(x, vx - w + 160)
+
+    def test_window_geometry_round_trip_through_prefs(self) -> None:
+        app = self._app()
+        app._window_geometry = {"x": 120, "y": 60, "w": 1400, "h": 900, "zoomed": False}
+        app._detail_geometry = {"x": 200, "y": 100, "w": 1000, "h": 720}
+        payload: dict = {"window": dict(app._window_geometry), "detail_window": dict(app._detail_geometry)}
+        self.assertEqual(ui.CursorAtlasApp._parse_saved_geometry(payload["window"]), app._window_geometry)
+        self.assertEqual(ui.CursorAtlasApp._parse_saved_geometry(payload["detail_window"]), {**app._detail_geometry, "zoomed": False})
+
+
+if __name__ == "__main__":
+    unittest.main()

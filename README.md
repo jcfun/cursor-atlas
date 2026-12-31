@@ -15,7 +15,7 @@
 
 ### 2. 自动下载、稳定源与安全覆盖安装
 
-- **下载源**：优先使用 GitHub 官方 API 的 Release Asset 端点（`api.github.com/.../releases/assets/<id>`，跟随官方 CDN 重定向），再尝试 Release 直链，最后按顺序回退到 `gh-proxy.com`、`ghfast.top` 加速镜像。镜像可通过 `CURSOR_ATLAS_UPDATE_MIRRORS` 用逗号分隔覆盖。连接或读取超时会自动切换下一个源，不把用户卡在单一慢源上。
+- **下载源**：优先使用 GitHub 官方 API 的 Release Asset 端点（`api.github.com/.../releases/assets/<id>`，跟随官方 CDN 重定向），再尝试 Release 直链，最后按顺序回退到本机实测可连通的 `ghproxy.net`、`gh-proxy.org` 镜像（2026-12-31 实测；其他地区或网络可设置 `CURSOR_ATLAS_UPDATE_MIRRORS` 为更快的可信镜像）。连接或读取超时会自动切换下一个源，不把用户卡在单一慢源上。
 - **完整性**：每个候选源下载到 `.part` 临时文件后必须匹配 GitHub Release API 提供的 SHA-256 摘要与字节大小；第三方镜像只作为传输加速，校验失败立即丢弃并换源，不能借镜像注入被篡改的程序。
 - **单文件版**：下载 `CursorAtlas-<版本>-win64-portable.exe`，备用独立助手 `CursorAtlasUpdater.exe` 等旧界面退出后，把旧 EXE 备份到 `%LOCALAPPDATA%\CursorAtlas\Updates\<版本>\backup`，在同目录写临时文件并原子替换，再启动新版。运行中的旧 EXE 暂时被占用时自动重试。
 - **运行目录版**：下载 `CursorAtlas-<版本>-win64.zip`，校验后解压到 Updates 暂存目录；独立助手比较文件哈希，只替换有变化的 EXE、运行库和资源，未变化的文件不动。替换前备份旧文件，任意关键替换失败则回滚已替换文件。对 `Program Files\CursorAtlas` 的写入会通过系统 UAC 请求管理员授权。

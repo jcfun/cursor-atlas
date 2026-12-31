@@ -24,7 +24,7 @@ from . import __version__
 ZIP_NAME = "CursorAtlas-{version}-win64.zip"
 PORTABLE_NAME = "CursorAtlas-{version}-win64-portable.exe"
 CHECKSUM_NAME = "SHA256SUMS.txt"
-DEFAULT_MIRRORS = ("https://gh-proxy.com/", "https://ghfast.top/")
+DEFAULT_MIRRORS = ("https://ghproxy.net/", "https://gh-proxy.org/")
 
 
 class UpdateInstallError(Exception):

@@ -17,7 +17,7 @@ import tkinter.font as tkfont
 import webbrowser
 from dataclasses import dataclass
 from pathlib import Path
-from tkinter import filedialog
+from tkinter import filedialog, messagebox
 from typing import Any
 
 from PIL import Image, ImageDraw, ImageTk
@@ -25,7 +25,7 @@ from PIL import Image, ImageDraw, ImageTk
 from . import __version__
 from .applier import (
     CURSOR_SIZE_MAX, CURSOR_SIZE_MIN, CURSOR_SIZE_STEP, ApplyResult, apply_scheme,
-    current_cursor_size, has_default_backup, restore_default_backup, undo_apply,
+    current_cursor_size, default_backup_path, has_default_backup, restore_default_backup, undo_apply,
 )
 from .project_info import (
     DEVELOPER_BILI_URL, DEVELOPER_BILI_UID, DEVELOPER_NAME, DEVELOPER_STATEMENT,
@@ -36,6 +36,7 @@ from .lock_state import CursorLock, clear_lock, enforce_if_locked, read_lock, re
 from .updater import UpdateResult, api_endpoint, check_for_update
 from .win_cursors import read_active_cursors
 from .catalog import EDITION_LABELS, discover_roots, scan_catalog
+from .deletion import DeleteError, DeletePlan, build_delete_plan, execute_delete_plan, format_size, remove_recent_history
 from .ani import load_animation, parse_cursor
 from .models import (
     ApplyError,
@@ -183,6 +184,14 @@ def pill(
 def hex_rgb(value: str) -> tuple[int, int, int]:
     value = value.lstrip("#")
     return int(value[0:2], 16), int(value[2:4], 16), int(value[4:6], 16)
+
+
+def danger_colors(palette: Palette) -> tuple[str, str, str]:
+    """Return foreground, soft background and outline for destructive controls."""
+
+    if palette.dark:
+        return "#ff7b89", "#3a1822", "#ff93a0"
+    return "#b4233a", "#fdecef", "#d14960"
 
 
 def make_tile_photo(image: Image.Image, size: int, palette: Palette, *, radius: int = 22, padding: int = 8) -> ImageTk.PhotoImage:
@@ -348,6 +357,101 @@ class PopupMenu:
         self.app.root.after_idle(callback)
 
 
+class ActionMenu:
+    """Small anchored popup for contextual actions (including red/danger rows)."""
+
+    def __init__(self, app: "CursorAtlasApp", items: list[tuple[Any, ...]], x: int, y: int, width: int = 320):
+        self.app = app
+        self.theme = app.theme
+        self.items = items
+        self.width = width
+        self.pad = 8
+        self.row_h = 40
+        self.header_h = 57
+        self.sep_h = 9
+        height = self.pad * 2
+        for item in items:
+            if item[0] == "sep":
+                height += self.sep_h
+            elif item[0] == "header":
+                height += self.header_h
+            else:
+                height += self.row_h
+        self.height = height
+        screen_w, screen_h = app.root.winfo_screenwidth(), app.root.winfo_screenheight()
+        px = max(6, min(int(x), screen_w - self.width - 6))
+        py = max(6, min(int(y), screen_h - self.height - 10))
+        self.top = tk.Toplevel(app.root)
+        self.top.overrideredirect(True)
+        self.top.configure(bg=self.theme.panel)
+        try:
+            self.top.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        self.top.geometry(f"{self.width}x{self.height}+{px}+{py}")
+        self.canvas = tk.Canvas(self.top, width=self.width, height=self.height, bg=self.theme.panel, highlightthickness=0)
+        self.canvas.pack(fill="both", expand=True)
+        self._draw()
+        self.top.bind("<Escape>", lambda _e: self.close())
+        self.canvas.bind("<Button-1>", lambda _e: self.top.after_idle(self.close), add="+")
+        self.top.protocol("WM_DELETE_WINDOW", self.close)
+        try:
+            self.top.grab_set()
+            self.top.focus_force()
+        except tk.TclError:
+            pass
+
+    def close(self) -> None:
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
+        try:
+            self.top.grab_release()
+        except tk.TclError:
+            pass
+        try:
+            self.top.destroy()
+        except tk.TclError:
+            pass
+        if self.app._popup is self:
+            self.app._popup = None
+
+    def _draw(self) -> None:
+        p, c = self.theme, self.canvas
+        w, h, pad = self.width, self.height, self.pad
+        danger, danger_bg, danger_line = danger_colors(p)
+        rounded(c, 0, 0, w - 1, h - 1, 14, fill=p.panel, outline=p.border_strong, width=1)
+        y = pad
+        for index, item in enumerate(self.items):
+            if item[0] == "sep":
+                c.create_line(16, y + 4, w - 16, y + 4, fill=p.border, width=1)
+                y += self.sep_h
+                continue
+            if item[0] == "header":
+                title, subtitle = str(item[1]), str(item[2])
+                c.create_text(18, y + 15, text=clip_text(title, ui_font(11, "bold"), w - 36), font=ui_font(11, "bold"), fill=p.text, anchor="w")
+                c.create_text(18, y + 37, text=clip_text(subtitle, ui_font(9), w - 36), font=ui_font(9), fill=p.dim, anchor="w")
+                y += self.header_h
+                continue
+            label, callback, is_danger = item[1], item[2], bool(item[3]) if len(item) > 3 else False
+            tag = f"action_row_{index}"
+            fg, hover_bg, outline = (danger, danger_bg, danger_line) if is_danger else (p.text, p.accent_dark, p.accent_line)
+            shape = rounded(c, 6, y + 1, w - 6, y + self.row_h - 2, 9, fill=p.panel, outline=p.border, width=1, tags=(tag,))
+            if is_danger:
+                c.create_text(23, y + self.row_h / 2, text="●", font=ui_font(8, "bold"), fill=fg, tags=(tag,))
+                c.create_text(41, y + self.row_h / 2, text=label, font=ui_font(11, "bold"), fill=fg, anchor="w", tags=(tag,))
+            else:
+                c.create_text(24, y + self.row_h / 2, text=label, font=ui_font(11), fill=fg, anchor="w", tags=(tag,))
+            c.tag_bind(tag, "<Enter>", lambda _e, s=shape, bg=hover_bg, ol=outline: (c.itemconfigure(s, fill=bg, outline=ol), c.configure(cursor="hand2")))
+            c.tag_bind(tag, "<Leave>", lambda _e, s=shape: (c.itemconfigure(s, fill=p.panel, outline=p.border), c.configure(cursor="")))
+            c.tag_bind(tag, "<Button-1>", lambda _e, fn=callback: self._invoke(fn))
+            y += self.row_h
+
+    def _invoke(self, callback: Any) -> None:
+        self.close()
+        self.app.root.after_idle(callback)
+
+
 class AboutDialog:
     def __init__(self, app: "CursorAtlasApp"):
         self.top = tk.Toplevel(app.root)
@@ -494,9 +598,11 @@ class CursorAtlasApp:
     GAP = 18
     SEARCH_HINT = "搜索名称、系列或作者…"
 
-    def __init__(self, root: tk.Tk, initial_scan: str | list[str] | None = None, theme_name: str = "dark", view_mode: str = "half"):
+    def __init__(self, root: tk.Tk, initial_scan: str | list[str] | None = None, theme_name: str = "dark", view_mode: str = "half", initial_action: str = ""):
         self.root = root
         self.initial_scan = initial_scan
+        self._initial_action = initial_action
+        self._after_scan_toast: tuple[str, str, int] | None = None
         self.theme_name = theme_name if theme_name in THEMES else "dark"
         self.theme = THEMES[self.theme_name]
         self.view_mode = view_mode if view_mode in ("half", "full") else "half"
@@ -506,9 +612,12 @@ class CursorAtlasApp:
         self._generation = 0
         self._results: queue.Queue[tuple[int, CatalogReport | None, BaseException | None]] = queue.Queue()
         self._apply_results: queue.Queue[tuple[str, Any, BaseException | None]] = queue.Queue()
+        self._instance_actions: queue.Queue[str] = queue.Queue()
+        self._instance_server: Any = None
         self._photos: list[ImageTk.PhotoImage] = []
         self._detail: DetailWindow | None = None
         self._popup: PopupMenu | None = None
+        self._search_window_id: int | None = None
         self._notice_dialog: DeveloperNoticeDialog | None = None
         self._update_results: queue.Queue[tuple[UpdateResult | None, BaseException | None]] = queue.Queue()
         self._update_checking = False
@@ -605,6 +714,7 @@ class CursorAtlasApp:
         self.search_entry.bind("<FocusOut>", self._search_focus_out)
         self.search_entry.bind("<KeyRelease>", self._search_key)
         self.search_entry.bind("<Escape>", self._search_escape)
+        self.search_entry.bind("<MouseWheel>", self._on_search_wheel, add="+")
         self.canvas.bind("<MouseWheel>", self._on_wheel, add="+")
         self.canvas.bind("<Motion>", self._on_canvas_motion, add="+")
         self.canvas.bind("<Leave>", self._on_canvas_leave, add="+")
@@ -621,7 +731,16 @@ class CursorAtlasApp:
         requested: str | list[str] | None = initial_scan
         if requested is None and self._extra_roots:
             requested = list(dict.fromkeys([*discover_roots(), *self._extra_roots]))
+        if initial_action == "switch-skin":
+            self._after_scan_toast = ("info", "已进入皮肤切换 · 选择一张卡片即可预览或应用", 5200)
         self.start_scan(requested)
+        if initial_action == "switch-skin":
+            # Explorer may still be in its "Show desktop" state when the native
+            # menu command starts us; explicitly restore and foreground twice
+            # (immediately and after the first paint) so Windows cannot leave
+            # the newly launched window minimized behind the desktop.
+            self.root.after(40, self._activate_window)
+            self.root.after(420, self._activate_window)
         if not self._developer_notice_ack:
             self.root.after(320, self._maybe_show_developer_notice)
         self._lock_watchdog_job = self.root.after(1000, self._lock_watchdog)
@@ -755,25 +874,46 @@ class CursorAtlasApp:
     def _on_wheel(self, event: Any) -> None:
         if self.report is None or self._nav in ("authors", "settings"):
             return
-        if not (self.main_x <= event.x < self.drawer_x and self.grid_top <= event.y < self.viewport_bottom):
+        if not (self.main_x <= event.x < self.drawer_x and 0 <= event.y < self.viewport_bottom):
             return
+        self._scroll_grid_by(event.delta)
+
+    def _on_search_wheel(self, event: Any) -> str:
+        # The search box is an embedded Tk window, so its wheel events do not
+        # bubble to the canvas.  Forward them to the same scroll container.
+        if self.report is not None and self._nav not in ("authors", "settings"):
+            self._scroll_grid_by(event.delta)
+        return "break"
+
+    def _scroll_grid_by(self, wheel_delta: int) -> None:
         if self._grid_max_scroll <= 0:
             return
-        notches = int(event.delta / 120)
-        delta = notches * 92 if notches else (36 if event.delta < 0 else -36)
+        notches = int(wheel_delta / 120)
+        delta = notches * 92 if notches else (36 if wheel_delta < 0 else -36)
         new = max(0, min(self._grid_max_scroll, self._grid_scroll - delta))
         diff = new - self._grid_scroll
         if diff:
             self.canvas.move("grid", 0, -diff)
+            self.canvas.move("scroll_header", 0, -diff)
             self._grid_scroll = new
             self._position_scrollbar()
+            self._sync_search_entry_visibility()
+
+    def _sync_search_entry_visibility(self) -> None:
+        if self._search_window_id is None:
+            return
+        try:
+            state = "hidden" if self._grid_scroll >= self.TOPBAR_H else "normal"
+            self.canvas.itemconfigure(self._search_window_id, state=state)
+        except tk.TclError:
+            pass
 
     @staticmethod
     def _cursor_for_tags(tags: tuple[str, ...] | list[str]) -> str:
         values = set(tags)
         if "search_box" in values:
             return "xterm"
-        prefixes = ("card_", "apply_", "nav_", "filter_", "author_card_", "setact_", "recent_", "fav_", "states_", "folder_", "export_", "scene_", "drawer_apply_", "drawer_size", "drawer_lock", "fontpreset_")
+        prefixes = ("card_", "apply_", "nav_", "filter_", "author_card_", "setact_", "recent_", "fav_", "states_", "folder_", "export_", "scene_", "drawer_apply_", "drawer_delete_", "drawer_size", "drawer_lock", "fontpreset_")
         exact = {"theme_toggle", "window_button", "sort_button", "drawer_close", "default_restore", "tech_toggle", "status_toggle", "clear_filters", "retry_scan"}
         if values.intersection(exact) or any(tag.startswith(prefixes) for tag in values):
             return "hand2"
@@ -938,6 +1078,11 @@ class CursorAtlasApp:
     def _poll_results(self) -> None:
         try:
             while True:
+                self._handle_instance_action(self._instance_actions.get_nowait())
+        except queue.Empty:
+            pass
+        try:
+            while True:
                 generation, report, error = self._results.get_nowait()
                 if generation != self._generation:
                     continue
@@ -953,6 +1098,10 @@ class CursorAtlasApp:
                     self._recent = self._recent[:5]
                     if self._lock.locked and self._lock_error and self._toast is None:
                         self._set_toast("error", f"锁定恢复异常：{self._lock_error}", 8000)
+                    if self._after_scan_toast is not None:
+                        kind, message, timeout = self._after_scan_toast
+                        self._after_scan_toast = None
+                        self._set_toast(kind, message, timeout)
                     self._render_report(report)
         except queue.Empty:
             pass
@@ -978,10 +1127,24 @@ class CursorAtlasApp:
 
     def _on_close(self) -> None:
         self._close_popup()
+        if self._instance_server is not None:
+            try:
+                self._instance_server.close()
+            except Exception:
+                pass
+            self._instance_server = None
         if self._notice_dialog is not None:
             self._notice_dialog.close_without_ack()
         self._cancel_stage()
         self._stop_spinner()
+        self._cancel_job("_drawer_slide_job")
+        if self._detail is not None:
+            try:
+                if self._detail.window.winfo_exists():
+                    self._detail.close()
+            except tk.TclError:
+                pass
+            self._detail = None
         self._cancel_job("_toast_job")
         self._cancel_job("_poll_job")
         self._cancel_job("_lock_watchdog_job")
@@ -989,6 +1152,44 @@ class CursorAtlasApp:
             self.root.destroy()
         except tk.TclError:
             pass
+
+    def _activate_window(self) -> None:
+        try:
+            self.root.deiconify()
+            if self.root.state() == "iconic":
+                self.root.state("normal")
+            self.root.lift()
+            self.root.focus_force()
+            if sys.platform == "win32":
+                hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+                user32 = ctypes.windll.user32
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                user32.BringWindowToTop(hwnd)
+                user32.SetForegroundWindow(hwnd)
+            self.root.attributes("-topmost", True)
+            self.root.after(220, lambda: self._drop_topmost())
+        except tk.TclError:
+            pass
+
+    def _drop_topmost(self) -> None:
+        try:
+            if self.root.winfo_exists():
+                self.root.attributes("-topmost", False)
+                self.root.lift()
+        except tk.TclError:
+            pass
+
+    def _handle_instance_action(self, action: str) -> None:
+        if action != "switch-skin":
+            return
+        self._activate_window()
+        if self.report is None or self._applying:
+            self._after_scan_toast = ("info", "已从桌面右键菜单进入 · 皮肤列表就绪后即可切换", 5200)
+            return
+        self._set_nav("all")
+        self._set_toast("info", "已从桌面右键菜单进入 · 点击卡片选择皮肤", 5200)
+        if self.report is not None:
+            self._render_report(self.report)
 
     def menu_items(self) -> list[tuple[Any, ...]]:
         items: list[tuple[Any, ...]] = [
@@ -1210,6 +1411,16 @@ class CursorAtlasApp:
             record = card.active_member() or card.primary
         self.open_detail(record)
 
+    def _right_click_card(self, _event: Any, card_uid: str) -> None:
+        if self.report is None or self._applying:
+            return
+        card = self._card_by_uid(card_uid)
+        if card is None:
+            return
+        record = card.active_member() or card.primary
+        self._select_card(card.uid, record.uid)
+        self.open_detail(record)
+
     def _set_nav(self, mode: str) -> None:
         if mode == "import":
             self._import_skins()
@@ -1425,6 +1636,175 @@ class CursorAtlasApp:
         self._recent.insert(0, name)
         self._recent = self._recent[:5]
         self._save_prefs()
+
+    def _open_recent_menu(self, event: Any, record: SchemeRecord) -> None:
+        self._close_popup()
+        x = getattr(event, "x_root", self.root.winfo_pointerx())
+        y = getattr(event, "y_root", self.root.winfo_pointery())
+        items: list[tuple[Any, ...]] = [
+            ("header", record.scheme_name, "仅整理最近使用历史，不改动原文件"),
+            ("item", "删除记录（保留原文件）", lambda r=record: self._remove_recent_record(r), True),
+        ]
+        self._popup = ActionMenu(self, items, x, y, width=338)
+
+    def _remove_recent_record(self, record: SchemeRecord) -> None:
+        name = record.scheme_name
+        updated = remove_recent_history(self._recent, name)
+        if updated == self._recent:
+            return
+        self._recent = updated
+        self._save_prefs()
+        self._set_toast("info", f"已删除最近使用记录：{name} · 原文件保留", 5200)
+        if self.report is not None:
+            self._render_report(self.report)
+
+    def _request_delete_card(self, card_uid: str, parent: tk.Misc | None = None) -> None:
+        if self.report is None or self._applying:
+            return
+        card = self._card_by_uid(card_uid)
+        if card is None:
+            return
+        dialog_parent = parent or self.root
+        active = card.active_member() is not None
+        if active and self._lock.locked:
+            messagebox.showwarning("暂时无法删除", "当前正在使用的皮肤处于锁定状态。请先点击“解除锁定”，再删除这张卡片。", parent=dialog_parent)
+            return
+        try:
+            plan = build_delete_plan(self.report, card_uid, self._source_roots)
+        except (DeleteError, OSError, ValueError) as exc:
+            messagebox.showerror("无法删除皮肤", f"没有找到可以安全删除的原始文件：\n{exc}", parent=dialog_parent)
+            return
+        if plan.is_empty:
+            messagebox.showinfo("没有可删除的内容", f"《{plan.title}》没有可追溯的原始文件或应用副本。", parent=dialog_parent)
+            return
+
+        count = len(plan.originals)
+        if count:
+            summary = f"将把《{plan.title}》的 {count} 个原始皮肤文件/文件夹（{format_size(plan.original_bytes)}）移入回收站。"
+        else:
+            summary = f"《{plan.title}》的原始文件已经不存在，本次将清理残留的应用副本。"
+        lines = [
+            summary,
+            "这会同时移除这张卡片的全部款式与档位，并清理它在收藏、最近使用和应用缓存中的记录。",
+        ]
+        if len(plan.affected_titles) > 1:
+            others = "、".join(title for title in plan.affected_titles if title != plan.title)
+            lines.append(f"同一原文件还关联其他卡片：{others}，它们也会一并消失。")
+        if plan.missing:
+            lines.append(f"另有 {len(plan.missing)} 个关联路径已经不存在。")
+        if count:
+            lines.append("")
+            lines.append("原始位置：")
+            for text in plan.originals[:4]:
+                short = text if len(text) <= 92 else text[:42] + "…" + text[-47:]
+                lines.append("• " + short)
+            if count > 4:
+                lines.append(f"• …以及其余 {count - 4} 个原始文件/文件夹")
+        lines.append("")
+        lines.append("原始文件会进入系统回收站，误删后可从回收站恢复。这不是仅删除图鉴记录。")
+        if active:
+            lines.append("该皮肤正在使用：删除前会先自动切换到另一套可用皮肤，避免系统光标失效。")
+        if not messagebox.askyesno(
+            "删除皮肤及原文件",
+            "\n".join(lines),
+            parent=dialog_parent,
+            icon="warning",
+            default=messagebox.NO,
+        ):
+            return
+        self._perform_delete_card(card, plan, dialog_parent)
+
+    def _switch_away_before_delete(self, card: SkinCard, plan: DeletePlan) -> str:
+        """Apply another complete skin before the active skin's files are removed."""
+
+        size = current_cursor_size()
+        deleted = {name.casefold() for name in plan.scheme_names}
+        failures: list[str] = []
+        if self.report is not None:
+            for other in self.report.cards:
+                if other.uid == card.uid:
+                    continue
+                candidates = [other.primary, *other.members]
+                seen: set[str] = set()
+                for record in candidates:
+                    if record.uid in seen or record.scheme_name.casefold() in deleted:
+                        continue
+                    seen.add(record.uid)
+                    if not record.complete or record.primary.source.kind not in ("zip", "folder"):
+                        continue
+                    try:
+                        apply_scheme(record, size)
+                    except Exception as exc:
+                        failures.append(f"{record.scheme_name}：{exc}")
+                        continue
+                    return record.scheme_name
+        # If no catalogue skin can be used, the saved pre-application default
+        # is a valid fallback only when it is not part of the card being removed.
+        try:
+            raw = json.loads(default_backup_path().read_text(encoding="utf-8"))
+            backup_name = str(raw.get("values", {}).get("", ["", 0])[0])
+        except (OSError, ValueError, TypeError, KeyError):
+            backup_name = ""
+        if backup_name and backup_name.casefold() not in deleted:
+            try:
+                restored = restore_default_backup()
+            except Exception as exc:
+                failures.append(f"默认备份：{exc}")
+            else:
+                if restored.casefold() not in deleted:
+                    return restored
+        detail = f"（最近一次尝试：{failures[-1]}）" if failures else ""
+        raise DeleteError("没有其他可用的完整皮肤可自动切换，原文件未删除。请先应用或导入另一套皮肤后再试。" + detail)
+
+    def _perform_delete_card(self, card: SkinCard, plan: DeletePlan, dialog_parent: tk.Misc) -> None:
+        fallback_name = ""
+        try:
+            if card.active_member() is not None:
+                fallback_name = self._switch_away_before_delete(card, plan)
+            outcome = execute_delete_plan(plan)
+        except Exception as exc:
+            messagebox.showerror("删除未完成", f"删除《{plan.title}》时遇到问题：\n{exc}", parent=self.root if not dialog_parent.winfo_exists() else dialog_parent)
+            if self.report is not None:
+                self._render_report(self.report)
+            return
+
+        changed = bool(outcome.deleted_originals or outcome.removed_links or outcome.removed_derived_dirs)
+        if outcome.failed:
+            lines = [f"《{plan.title}》有 {len(outcome.failed)} 项没有删除成功："]
+            for path, reason in outcome.failed[:4]:
+                lines.append(f"• {Path(path).name}：{reason}")
+            if len(outcome.failed) > 4:
+                lines.append(f"• 其余 {len(outcome.failed) - 4} 项")
+            lines.append("")
+            lines.append("为保留可恢复性，应用不会在原始文件删除失败时清理它的镜像。请关闭占用文件的程序后重试。")
+            messagebox.showwarning("部分内容未删除", "\n".join(lines), parent=self.root)
+        else:
+            self._recent = [name for name in self._recent if name not in set(plan.scheme_names)]
+            self._favorites.discard(card.family_key)
+            self._save_prefs()
+            self._selected_card_uid = None
+            self._selected_record_uid = None
+            self._tech_open = False
+            self._last_apply = None
+            if self._detail is not None:
+                try:
+                    if self._detail.window.winfo_exists():
+                        self._detail.close()
+                except tk.TclError:
+                    pass
+            if fallback_name:
+                self._cursor_size = current_cursor_size()
+                self._cursor_size_preview = self._cursor_size
+                suffix = f" · 已切换到 {fallback_name}"
+            else:
+                suffix = ""
+            if outcome.deleted_originals:
+                message = f"已删除《{plan.title}》及 {len(outcome.deleted_originals)} 个原始文件/文件夹（回收站可恢复）{suffix}"
+            else:
+                message = f"已清理《{plan.title}》的残留副本{suffix}"
+            self._after_scan_toast = ("success", message, 7200)
+        if changed or not outcome.failed:
+            self.start_scan(list(self._source_roots) if self._source_roots else None, force=True)
 
     def _clear_recent(self) -> None:
         self._recent = []
@@ -1777,6 +2157,7 @@ class CursorAtlasApp:
         c.configure(bg=p.bg)
         self._photos.clear()
         self._scroll_thumb_id = None
+        self._search_window_id = None
         self._stage_image_id = None
         self._cta_text_id = None
         self._stage_pending = None
@@ -1784,13 +2165,21 @@ class CursorAtlasApp:
             self._selected_card_uid = None
             self._selected_record_uid = None
         self._draw_sidebar(report)
+        header_before = set(c.find_all())
         self._draw_topbar(report)
+        for item in set(c.find_all()) - header_before:
+            c.addtag_withtag("scroll_header", item)
         if self._nav == "authors":
             self._draw_authors(report)
         elif self._nav == "settings":
             self._draw_settings(report)
         else:
             self._draw_grid(report)
+        if self._grid_scroll and self._nav not in ("authors", "settings"):
+            # Re-renders (selection, theme, resize, timer) must preserve the
+            # same offset for the header as for the cards.
+            c.move("scroll_header", 0, -self._grid_scroll)
+        self._sync_search_entry_visibility()
         before = set(c.find_all())
         self._draw_drawer(report)
         new_items = set(c.find_all()) - before
@@ -1894,6 +2283,7 @@ class CursorAtlasApp:
                 rounded(c, 16, y + 4, 42, y + 30, 7, fill=p.tile, outline="", tags=(tag,))
             c.create_text(50, y + 17, text=clip_text(rec.scheme_name, ui_font(10), w - 70), font=ui_font(10), fill=p.dim, anchor="w", tags=(tag,))
             c.tag_bind(tag, "<Button-1>", lambda _e, r=rec: self._open_recent(r))
+            c.tag_bind(tag, "<Button-3>", lambda e, r=rec: self._open_recent_menu(e, r))
             c.tag_bind(tag, "<Enter>", lambda _e, s=shape: (c.itemconfigure(s, fill=p.panel_hover), c.configure(cursor="hand2")))
             c.tag_bind(tag, "<Leave>", lambda _e, s=shape: (c.itemconfigure(s, fill=p.panel_soft), c.configure(cursor="")))
             y += 38
@@ -1944,7 +2334,7 @@ class CursorAtlasApp:
         c.create_oval(search_x + 15, controls_y + 11, search_x + 25, controls_y + 21, outline=p.faint, width=2, tags=("search_box",))
         c.create_line(search_x + 24, controls_y + 20, search_x + 30, controls_y + 26, fill=p.faint, width=2, tags=("search_box",))
         self.search_entry.configure(bg=p.panel, fg=p.faint if self._search_placeholder else p.text, insertbackground=p.text, selectbackground=p.accent, selectforeground=p.on_accent)
-        c.create_window(search_x + 36, controls_y + 19, window=self.search_entry, width=max(40, search_w - 48), height=26, anchor="w")
+        self._search_window_id = c.create_window(search_x + 36, controls_y + 19, window=self.search_entry, width=max(40, search_w - 48), height=26, anchor="w")
         c.tag_bind("search_box", "<Button-1>", lambda _e: self.search_entry.focus_set())
         c.tag_bind("search_box", "<Enter>", lambda _e: c.configure(cursor="xterm"))
         c.tag_bind("search_box", "<Leave>", lambda _e: c.configure(cursor=""))
@@ -2032,6 +2422,7 @@ class CursorAtlasApp:
         c.tag_bind(lift_tag, "<Leave>", leave)
         c.tag_bind(click_tag, "<Button-1>", lambda _e, cu=uid: self._select_card(cu))
         c.tag_bind(click_tag, "<Double-Button-1>", lambda _e, cd=card: self._open_card_detail(cd))
+        c.tag_bind(click_tag, "<Button-3>", lambda e, cu=uid: self._right_click_card(e, cu))
 
     def _card_apply_button(self, record: SchemeRecord, x: float, y: float, width: float, height: float, lift_tag: str) -> None:
         c, p = self.canvas, self.theme
@@ -2374,6 +2765,8 @@ class CursorAtlasApp:
         y += 40 + 10
         self._draw_drawer_actions(card, record, ix, y, sw, 34)
         y += 34 + 12
+        self._draw_drawer_delete(card, ix, y, sw, 36)
+        y += 36 + 12
         if has_default_backup():
             c.create_text(ix, y, text="↺ 恢复默认光标", font=ui_font(11, "bold"), fill=p.warning, anchor="nw", tags=("default_restore",))
             c.tag_bind("default_restore", "<Button-1>", self.request_restore_default)
@@ -2472,6 +2865,21 @@ class CursorAtlasApp:
             c.tag_bind(tag, "<Button-1>", lambda _e, fn=callback, a=args: fn(*a))
             c.tag_bind(tag, "<Enter>", lambda _e, s=shape: (c.itemconfigure(s, outline=p.accent_line), c.configure(cursor="hand2")))
             c.tag_bind(tag, "<Leave>", lambda _e, s=shape, o=outline: (c.itemconfigure(s, outline=o), c.configure(cursor="")))
+
+    def _draw_drawer_delete(self, card: SkinCard, x: float, y: float, w: float, h: float) -> None:
+        c, p = self.canvas, self.theme
+        danger, danger_bg, danger_line = danger_colors(p)
+        tag = f"drawer_delete_{card.uid}"
+        label = "删除皮肤及原文件"
+        if self._applying:
+            label, danger, danger_bg, danger_line = "操作进行中…", p.faint, p.panel_hover, p.border
+        shape = rounded(c, x, y, x + w, y + h, h / 2, fill=danger_bg, outline=danger_line, width=1, tags=(tag,))
+        c.create_text(x + 16, y + h / 2, text="●", font=ui_font(9, "bold"), fill=danger, anchor="w", tags=(tag,))
+        c.create_text(x + w / 2 + 7, y + h / 2, text=label, font=ui_font(11, "bold"), fill=danger, anchor="center", tags=(tag,))
+        if not self._applying:
+            c.tag_bind(tag, "<Button-1>", lambda _e, cu=card.uid: self._request_delete_card(cu))
+            c.tag_bind(tag, "<Enter>", lambda _e, s=shape, fg=danger, bg=danger_bg: (c.itemconfigure(s, fill=bg, outline=fg, width=2), c.configure(cursor="hand2")))
+            c.tag_bind(tag, "<Leave>", lambda _e, s=shape, ol=danger_line, bg=danger_bg: (c.itemconfigure(s, fill=bg, outline=ol, width=1), c.configure(cursor="")))
 
     def _draw_technical_details(self, record: SchemeRecord, x: float, y: float, w: float, bottom: int) -> None:
         c, p = self.canvas, self.theme
@@ -2584,19 +2992,29 @@ class CursorAtlasApp:
         self._detail = DetailWindow(self.root, record, self.theme, self.width, self.height, self)
 
 
-def run_gui(initial_scan: str | None = None, theme_name: str = "dark", view_mode: str = "half") -> int:
-    for call in (
-        lambda: ctypes.windll.shcore.SetProcessDpiAwareness(1),
-        lambda: ctypes.windll.user32.SetProcessDPIAware(),
-    ):
-        try:
-            call()
-            break
-        except Exception:
-            continue
-    root = tk.Tk()
-    CursorAtlasApp(root, initial_scan=initial_scan, theme_name=theme_name, view_mode=view_mode)
-    root.mainloop()
+def run_gui(initial_scan: str | None = None, theme_name: str = "dark", view_mode: str = "half", initial_action: str = "") -> int:
+    from .instance import InstanceServer, acquire_switch_launch_mutex
+
+    mutex = acquire_switch_launch_mutex() if initial_action == "switch-skin" else None
+    if initial_action == "switch-skin" and mutex is None:
+        return 0
+    try:
+        for call in (
+            lambda: ctypes.windll.shcore.SetProcessDpiAwareness(1),
+            lambda: ctypes.windll.user32.SetProcessDPIAware(),
+        ):
+            try:
+                call()
+                break
+            except Exception:
+                continue
+        root = tk.Tk()
+        app = CursorAtlasApp(root, initial_scan=initial_scan, theme_name=theme_name, view_mode=view_mode, initial_action=initial_action)
+        app._instance_server = InstanceServer(app._instance_actions.put)
+        root.mainloop()
+    finally:
+        if mutex is not None:
+            mutex.close()
     return 0
 
 
@@ -2731,7 +3149,18 @@ class DetailWindow:
         c.create_text(margin + bw + 20, 43, text="方案详情", font=ui_font(13, "bold"), fill=p.dim, anchor="w")
         ro = "●  拖动调节大小 · 点击应用后生效"
         rw = text_width(ro, ui_font(10, "bold")) + 26
-        pill(c, self.width - margin - rw, 27, ro, ui_font(10, "bold"), p.green, p.green_dark, pad_x=13, pad_y=6)
+        danger, danger_bg, danger_line = danger_colors(p)
+        delete_label = "●  删除皮肤及原文件"
+        delete_w = text_width(delete_label, ui_font(11, "bold")) + 34
+        delete_x2 = self.width - margin
+        delete_x1 = delete_x2 - delete_w
+        delete_tag = "detail_delete"
+        delete_shape = rounded(c, delete_x1, 25, delete_x2, 59, 17, fill=danger_bg, outline=danger_line, width=1, tags=(delete_tag,))
+        c.create_text((delete_x1 + delete_x2) / 2, 42, text=delete_label, font=ui_font(11, "bold"), fill=danger, tags=(delete_tag,))
+        c.tag_bind(delete_tag, "<Button-1>", lambda _e: self._detail_delete_click())
+        c.tag_bind(delete_tag, "<Enter>", lambda _e: (c.itemconfigure(delete_shape, outline=danger, width=2), c.configure(cursor="hand2")))
+        c.tag_bind(delete_tag, "<Leave>", lambda _e: (c.itemconfigure(delete_shape, outline=danger_line, width=1), c.configure(cursor="")))
+        pill(c, delete_x1 - 10 - rw, 27, ro, ui_font(10, "bold"), p.green, p.green_dark, pad_x=13, pad_y=6)
 
     def _draw_hero(self, record: SchemeRecord) -> None:
         c, p = self.canvas, self.theme
@@ -2887,6 +3316,14 @@ class DetailWindow:
             return
         self.app.request_apply(self.record, self.app._cursor_size_preview)
 
+    def _detail_delete_click(self) -> None:
+        if not self._alive or self.record is None or self.app._applying:
+            return
+        card = next((candidate for candidate in (self.app.report.cards if self.app.report is not None else []) if any(member.uid == self.record.uid for member in candidate.members)), None)
+        if card is None:
+            return
+        self.app._request_delete_card(card.uid, parent=self.window)
+
     def _draw_states(self, record: SchemeRecord, y: int) -> None:
         c, p = self.canvas, self.theme
         x1, x2 = 36, self.width - 36
@@ -3006,17 +3443,27 @@ class DetailWindow:
             self._anim_job = None
 
 
-def run_gui(initial_scan: str | None = None, theme_name: str = "dark", view_mode: str = "half") -> int:
-    for call in (
-        lambda: ctypes.windll.shcore.SetProcessDpiAwareness(1),
-        lambda: ctypes.windll.user32.SetProcessDPIAware(),
-    ):
-        try:
-            call()
-            break
-        except Exception:
-            continue
-    root = tk.Tk()
-    CursorAtlasApp(root, initial_scan=initial_scan, theme_name=theme_name, view_mode=view_mode)
-    root.mainloop()
+def run_gui(initial_scan: str | None = None, theme_name: str = "dark", view_mode: str = "half", initial_action: str = "") -> int:
+    from .instance import InstanceServer, acquire_switch_launch_mutex
+
+    mutex = acquire_switch_launch_mutex() if initial_action == "switch-skin" else None
+    if initial_action == "switch-skin" and mutex is None:
+        return 0
+    try:
+        for call in (
+            lambda: ctypes.windll.shcore.SetProcessDpiAwareness(1),
+            lambda: ctypes.windll.user32.SetProcessDPIAware(),
+        ):
+            try:
+                call()
+                break
+            except Exception:
+                continue
+        root = tk.Tk()
+        app = CursorAtlasApp(root, initial_scan=initial_scan, theme_name=theme_name, view_mode=view_mode, initial_action=initial_action)
+        app._instance_server = InstanceServer(app._instance_actions.put)
+        root.mainloop()
+    finally:
+        if mutex is not None:
+            mutex.close()
     return 0

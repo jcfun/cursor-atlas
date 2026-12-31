@@ -24,6 +24,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--view", choices=("half", "full"), default="half", help="启动窗口：half 半屏 / full 全屏")
     parser.add_argument("--version", action="version", version=f"Cursor Atlas {__version__}")
     parser.add_argument("--check-update", action="store_true", help="向上游开源仓库查询最新 Release，并输出 JSON")
+    parser.add_argument("--switch-skin", action="store_true", help="从桌面右键菜单启动：唤起已有窗口或直接进入皮肤切换")
     parser.add_argument("--enforce-lock", action="store_true", help="恢复已锁定的光标样式与大小后退出")
     parser.add_argument("--lock-guard", action="store_true", help="登录后在后台守护已锁定的光标设置")
     args = parser.parse_args(argv)
@@ -67,7 +68,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     from cursor_atlas.ui import run_gui
-    return run_gui(args.scan, theme_name=args.theme, view_mode=args.view)
+    return run_gui(args.scan, theme_name=args.theme, view_mode=args.view, initial_action="switch-skin" if args.switch_skin else "")
 
 
 if __name__ == "__main__":

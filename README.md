@@ -1,8 +1,31 @@
-# 光标图鉴 · Cursor Atlas 0.7.0
+# 光标图鉴 · Cursor Atlas 0.8.0
 
 面向 Windows 的鼠标启动器与鼠标指针皮肤管理工具。
 
 > **项目定位**：本项目由 **洛雨烟云** 开发，最初的出发点是为 B 站 UP 主 **闪电蘑菇** 制作一款好用的鼠标启动器；同时，它也兼顾其他鼠标皮肤的使用，可以浏览、导入并应用其他来源的鼠标皮肤。
+
+## v0.8.0：滚轮层级、真实删除与 Windows 11 桌面一级右键入口
+
+### 1. 搜索框、分类栏与卡片共用滚动偏移
+
+- 搜索框、“动态 / 静态 / 收藏”等筛选、排序与顶部控件现在和卡片网格属于同一滚动表面；向上滚动时整条顶栏随卡片一起移出视野，再向上滚回时复位。
+- 搜索框是嵌入 Canvas 的 Tk 子窗口，单独接收 `<MouseWheel>` 后也转发给同一个滚动函数，不会出现鼠标停在搜索框上滚轮失效的情况。
+- 渲染、选中卡片、切换主题或窗口尺寸变化时，顶栏和网格按同一个 `_grid_scroll` 重新定位；顶栏滚出视口后隐藏输入框，避免不可见控件继续接收输入。侧栏、结果抽屉和状态栏保持固定。
+
+### 2. “最近使用”只删历史，卡片删除才删真实原文件
+
+- 右键左侧“最近使用”条目会弹出菜单，红色操作是 **删除记录（保留原文件）**：只从 `recent` 历史中移除该方案名并保存偏好，素材卡片、收藏、ZIP 与解压目录全部不变。
+- 左键点击卡片，右侧抽屉继续显示鼠标大小滑块，并新增红色 **删除皮肤及原文件**。右键任意卡片会直接打开它的完整方案详情，详情顶栏同样有红色删除入口。
+- 真正删除前会列出影响范围并要求确认：一张卡片可能由动态、静态、纯指针及多档位等多个原始皮肤包组成，删除卡片会处理它的全部款式和档位，而不是只删当前预览的其中一个 ZIP。
+- 删除计划会把 `%LOCALAPPDATA%\CursorAtlas\Library` 中的 NTFS 硬链接按文件标识回溯到桌面素材目录里的真实源文件，也支持跨卷复制回退的路径映射。原始 ZIP 或解压皮肤目录被移入 **Windows 回收站**；应用自己的 `Library` 硬链接、`Schemes` 暂存副本、目录缓存及收藏/最近使用记录随之清理。不会删除配置目录以外的无关文件，也不会把不在已配置素材根目录中的路径当作原文件。
+- 若删除的是当前正在使用的皮肤：未锁定时会先把系统光标切换到另一套完整可用皮肤，再删除原文件；锁定期间会提示先解除锁定。某个原始文件被占用或回收失败时保留应用镜像，列出失败原因供重试，避免“界面看起来删了、磁盘其实还在”。
+
+### 3. Windows 11 桌面空白处一级右键菜单
+
+- `native/context_menu` 提供原生 x64 `IExplorerCommand`（`CursorAtlasContextMenu.dll`）以及带外部内容身份的无签名稀疏 MSIX 包。清单使用 `desktop10:ItemType Type="DesktopBackground"`，只给桌面空白处右键菜单增加 **切换光标皮肤**，不会污染文件或文件夹菜单。
+- 点击后由原生 DLL 启动同目录的 `CursorAtlas.exe --switch-skin`。没有已运行窗口时直接进入皮肤总览；已有 v0.8.0 窗口时，通过仅监听 `127.0.0.1` 的随机端口和随机令牌唤起现有窗口，切回“全部皮肤”并置前，不重复启动主界面。原生 DLL 的 `GetTitle/GetIcon/GetState` 不启动进程，只有 `Invoke` 才启动。
+- 新版本 Windows 11 可能默认把应用扩展收进子菜单。`CursorAtlasMenuPlacement.exe initialize` 仅在当前用户尚无显式选择时，通过系统的上下文菜单扩展设置把本包放到一级；已有用户选择会保留。该辅助程序使用未公开的 `Windows.Internal.Shell.FileExplorer.ContextMenu.FileExplorerContextMenuSettings` 接口，若未来系统移除该接口，安装脚本会提示到“设置 → 个性化 → 上下文菜单 → 应用扩展”中手动开启，基础菜单命令仍保持已注册。
+- 参考实现与 MIT 署名见 `native/context_menu/THIRD_PARTY_NOTICES.md`。无签名部署使用微软 `AllowUnsigned` 标识，安装稀疏包与写入 `Program Files` 需要管理员权限；公开分发时可替换为可信签名证书。
 
 ## 0.1 鼠标样式与大小锁定（v0.7.0）
 
@@ -21,7 +44,7 @@
 - 皮肤来源作者：闪电蘑菇（B 站 UID `24615859`，https://space.bilibili.com/24615859）
 - 现阶段可用皮肤来源均属于闪电蘑菇；相关作品版权归原作者所有。
 - 开源仓库：**https://github.com/ly15285252659/cursor-atlas**（公开仓库，已推送 `main`）。配置位于 `cursor_atlas/project_info.py` 的 `REPOSITORY_URL`。
-- 夸克网盘目标位置与分享方式：**【待补充：网盘路径 / 分享方式】**。发布压缩包已生成为 `dist/CursorAtlas-0.7.0-win64.zip`，收到目标后才执行上传；当前未上传、未创建分享链接。
+- 夸克网盘目标位置与分享方式：**【待补充：网盘路径 / 分享方式】**。v0.8.0 发布压缩包由 `packaging/build.ps1` 生成到 `dist/CursorAtlas-0.8.0-win64.zip`；当前未上传、未创建分享链接。
 
 首次启动（同一用户配置下没有确认记录）会在主界面显示模态「开发者声明」，文案来源 `project_info.DEVELOPER_STATEMENT`：欢迎语、开发者为洛雨烟云、初衷是为闪电蘑菇制作鼠标启动器、现阶段来源归属、兼顾其他皮肤、Star 邀请、署名。弹窗提供「★ 为开源仓库点个 Star」与「我已知晓」。
 
@@ -40,7 +63,7 @@
 
 ### 发布、Git 与跨电脑验证
 
-- 夸克网盘尚未上传：目标路径/分享方式待补充。已准备完整源码与 `dist/CursorAtlas-0.7.0-win64.zip`、桌面单文件版。
+- 夸克网盘尚未上传：目标路径/分享方式待补充。v0.8.0 由下面“构建与分发”生成完整源码对应的运行目录、单文件版与原生桌面菜单载荷。
 - Git：已初始化并推送至公开仓库 https://github.com/ly15285252659/cursor-atlas；`.gitignore` 排除构建产物和安装包。
 - 跨电脑：详见交付说明；本机无法实际取得第二台独立硬件/Windows 环境，只做干净用户配置、不同目录的解压运行冒烟，结论限定为可移植性预检，不冒充实机跨电脑测试。
 
@@ -137,6 +160,27 @@ cd "C:\Users\ASUS\Desktop\可视化工作台开发\cursor-atlas"
 powershell -NoProfile -ExecutionPolicy Bypass -File packaging/build.ps1
 ```
 
-`build.ps1` 生成 onedir 与 `dist\CursorAtlas-0.5.0-win64.zip`。桌面部署使用相同入口、图标、版本资源的 PyInstaller `--onefile --windowed` 构建，复制为 `桌面\光标图鉴.exe`，快捷方式 `桌面\光标图鉴.lnk` 指向该文件。首次运行生成 `Library`、`Cache`；之后直接命中缓存。
+`packaging/build.ps1` 生成 onedir `dist\CursorAtlas\` 与 `dist\CursorAtlas-0.8.0-win64.zip`；`packaging/build_portable.ps1` 生成单文件 `dist\portable\CursorAtlas-Portable.exe`，可备份旧版后复制为桌面的 `光标图鉴.exe`，原有 `光标图鉴.lnk` 仍指向该入口。首次运行生成 `Library`、`Cache`；之后直接命中缓存。
+
+桌面一级右键入口需要额外编译原生组件（Visual Studio 2022/2026 Build Tools 的 MSVC x64、Windows SDK、CMake、Ninja）：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File native/context_menu/build.ps1
+# 以管理员身份运行；脚本只安装到 Program Files\CursorAtlas 并注册当前用户的无签名稀疏包
+powershell -NoProfile -ExecutionPolicy Bypass -File packaging/install_context_menu.ps1
+# 可选：检查或移除一级显示偏好 / 整个入口
+& "C:\Program Files\CursorAtlas\CursorAtlasMenuPlacement.exe" read
+powershell -NoProfile -ExecutionPolicy Bypass -File packaging/uninstall_context_menu.ps1
+```
+
+安装脚本先停止安装目录内的旧 `CursorAtlas.exe`，再复制最新 onedir 载荷、原生 DLL 与菜单包，使用 `Add-AppxPackage -ExternalLocation ... -AllowUnsigned` 注册，并调用 `CursorAtlasMenuPlacement.exe initialize`。升级时重新构建并运行安装脚本即可；稳定安装目录保证桌面菜单的 DLL/EXE 相对路径不变。
+
+验证命令：
+
+```powershell
+python -B -m unittest tests.test_deletion tests.test_instance tests.test_ui_upgrade -v
+# 可选的真实回收站冒烟（只回收一个临时小文本文件）
+$env:CURSOR_ATLAS_RUN_RECYCLE_TESTS="1"; python -B -m unittest tests.test_deletion.RecycleBinIntegrationTests -v
+```
 
 依赖：Python 3.11、Tkinter、Pillow、NumPy；PyInstaller 仅构建期使用。Windows 指针实际大小调节使用 `SystemParametersInfoW(0x2029)`（Windows 11 设置面板同款未文档化动作）；最小支持目标为本机 Windows 11。若未来系统移除该动作，回退方案是仅写 `CursorBaseSize` 并提示重新登录，但实时生效无法保证。

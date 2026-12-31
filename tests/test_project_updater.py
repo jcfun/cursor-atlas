@@ -72,7 +72,7 @@ class UpdaterTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
 
     def test_current_package_version(self):
-        self.assertEqual(__version__, "0.7.0")
+        self.assertEqual(__version__, "0.8.0")
 
 
 if __name__ == "__main__":

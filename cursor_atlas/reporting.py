@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict
 from typing import Any
 
+from . import __version__
 from .models import SchemeRecord, SchemeVariant, ScanReport
 
 
@@ -76,7 +77,7 @@ def _record_dict(record: SchemeRecord) -> dict[str, Any]:
 
 def report_to_dict(report: ScanReport) -> dict[str, Any]:
     return {
-        "tool": "Cursor Atlas 0.7.0",
+        "tool": f"Cursor Atlas {__version__}",
         "mode": "read-only",
         "scope_note": "仅检查 --scan 指定目录及其中的 ZIP；未写注册表、未解压、未移动或删除文件，未全盘搜索。",
         "scanned_root": report.scanned_root,
@@ -89,7 +90,7 @@ def report_to_dict(report: ScanReport) -> dict[str, Any]:
 
 def format_human(report: ScanReport) -> str:
     lines: list[str] = []
-    lines.append(f"光标图鉴 · Cursor Atlas 0.7.0 | {report.scanned_root}")
+    lines.append(f"光标图鉴 · Cursor Atlas {__version__} | {report.scanned_root}")
     lines.append("模式：只读（未写注册表 / 未解压 / 未移动或删除文件；仅扫描该目录及 ZIP，未全盘搜索）")
     lines.append("")
     a = report.active

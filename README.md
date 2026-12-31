@@ -1,8 +1,38 @@
-# 光标图鉴 · Cursor Atlas 0.8.0
+# 光标图鉴 · Cursor Atlas 0.8.1
 
 面向 Windows 的鼠标启动器与鼠标指针皮肤管理工具。
 
 > **项目定位**：本项目由 **洛雨烟云** 开发，最初的出发点是为 B 站 UP 主 **闪电蘑菇** 制作一款好用的鼠标启动器；同时，它也兼顾其他鼠标皮肤的使用，可以浏览、导入并应用其他来源的鼠标皮肤。
+
+## v0.8.1：上游自动覆盖更新、一次公告与最近使用菜单点外关闭
+
+### 1. 自动接收上游更新公告
+
+- v0.7.0 已预留只读更新检测：读取 `project_info.REPOSITORY_URL`（本项目为 GitHub `ly15285252659/cursor-atlas`）的 `releases/latest`，没有 Release 时回退 Tags，数值比较版本；但旧版只在设置页手动点击“检查更新”，成功后打开上游页面，不会启动时通知，也没有自更新能力。
+- v0.8.1 在正常启动约 1.3 秒后于后台线程静默检查最新 GitHub Release，不阻塞扫描和界面操作；断网或接口临时失败时不弹出错误骚扰，设置页仍可手动重试。
+- 只有上游最新版本高于当前版本才弹出“发现新版本”公告。公告从 Release 正文提炼最多 5 条纯文本摘要：去掉 Markdown 标题、链接语法、代码标记和纯链接行，过长内容截断，只保留本次更新要点。
+- 弹窗提供“知道了”和“立即更新”。点击“立即更新”后程序自己下载、校验并覆盖安装，再自动重启到新版，不再把用户送去仓库手动找附件。纯数字小步递增版本号（例如 `0.8.0 → 0.8.1`），不跳大版本。
+
+### 2. 自动下载、稳定源与安全覆盖安装
+
+- **下载源**：优先使用 GitHub 官方 API 的 Release Asset 端点（`api.github.com/.../releases/assets/<id>`，跟随官方 CDN 重定向），再尝试 Release 直链，最后按顺序回退到 `gh-proxy.com`、`ghfast.top` 加速镜像。镜像可通过 `CURSOR_ATLAS_UPDATE_MIRRORS` 用逗号分隔覆盖。连接或读取超时会自动切换下一个源，不把用户卡在单一慢源上。
+- **完整性**：每个候选源下载到 `.part` 临时文件后必须匹配 GitHub Release API 提供的 SHA-256 摘要与字节大小；第三方镜像只作为传输加速，校验失败立即丢弃并换源，不能借镜像注入被篡改的程序。
+- **单文件版**：下载 `CursorAtlas-<版本>-win64-portable.exe`，备用独立助手 `CursorAtlasUpdater.exe` 等旧界面退出后，把旧 EXE 备份到 `%LOCALAPPDATA%\CursorAtlas\Updates\<版本>\backup`，在同目录写临时文件并原子替换，再启动新版。运行中的旧 EXE 暂时被占用时自动重试。
+- **运行目录版**：下载 `CursorAtlas-<版本>-win64.zip`，校验后解压到 Updates 暂存目录；独立助手比较文件哈希，只替换有变化的 EXE、运行库和资源，未变化的文件不动。替换前备份旧文件，任意关键替换失败则回滚已替换文件。对 `Program Files\CursorAtlas` 的写入会通过系统 UAC 请求管理员授权。
+- 下载期间公告显示百分比、已下载/总大小和当前阶段；完成后显示“正在安装”。若源全部失败、缺少资产或摘要不符，会显示明确错误并允许重试，不会在未校验时执行下载文件。
+
+### 3. 更新公告每个版本只提示一次
+
+- 用户点击“知道了”、窗口关闭按钮或 Esc，或者更新包下载校验完成并开始安装时，应用将已读版本写入 `%LOCALAPPDATA%\CursorAtlas\preferences.json` 的 `update_notice_ack_version`。
+- 同一版本以后启动、自动检查或手动检查都不再弹公告；设置页仍显示新版本并可主动前往。未来发布更高版本时会作为新公告再提示一次。
+- 若程序在用户确认前退出，记录不写入，下次仍会提示，避免把“没看到”误记为已知晓。`CURSOR_ATLAS_DISABLE_AUTO_UPDATE=1` 可用于离线或自动化测试，`CURSOR_ATLAS_UPDATE_API_URL` 可覆盖上游发布接口。
+
+### 4. “最近使用”右键菜单点击其他位置立即收起
+
+- 右键最近使用条目弹出的菜单不再使用 Tk 独占 grab。Windows 下每 18ms 读取一次鼠标按钮状态，在菜单外任意位置按下左键、右键或中键即可收起；点击可穿透到下方控件，不需要先点一下菜单。
+- 唯一例外是红色“删除记录（保留原文件）”按钮：只有点到它才执行只删历史的操作；点击标题、说明、菜单边框或菜单外任何位置都只关闭菜单，不修改历史或原文件。Esc 仍可关闭。
+
+发布 v0.8.1 时，GitHub Release 附件同时提供 `CursorAtlas-0.8.1-win64.zip`（onedir）与 `CursorAtlas-0.8.1-win64-portable.exe`；v0.7.0/v0.8.0 的旧客户端可手动点击设置页“检查更新”识别该 Release，但旧二进制自身没有启动公告和自动覆盖代码，自动接收公告与“立即更新”从 v0.8.1 起生效。
 
 ## v0.8.0：滚轮层级、真实删除与 Windows 11 桌面一级右键入口
 
@@ -44,7 +74,7 @@
 - 皮肤来源作者：闪电蘑菇（B 站 UID `24615859`，https://space.bilibili.com/24615859）
 - 现阶段可用皮肤来源均属于闪电蘑菇；相关作品版权归原作者所有。
 - 开源仓库：**https://github.com/ly15285252659/cursor-atlas**（公开仓库，已推送 `main`）。配置位于 `cursor_atlas/project_info.py` 的 `REPOSITORY_URL`。
-- 夸克网盘目标位置与分享方式：**【待补充：网盘路径 / 分享方式】**。v0.8.0 发布压缩包由 `packaging/build.ps1` 生成到 `dist/CursorAtlas-0.8.0-win64.zip`；当前未上传、未创建分享链接。
+- 夸克网盘目标位置与分享方式：**【待补充：网盘路径 / 分享方式】**。v0.8.1 发布压缩包由 `packaging/build.ps1` 生成到 `dist/CursorAtlas-0.8.1-win64.zip`；当前未上传、未创建分享链接。
 
 首次启动（同一用户配置下没有确认记录）会在主界面显示模态「开发者声明」，文案来源 `project_info.DEVELOPER_STATEMENT`：欢迎语、开发者为洛雨烟云、初衷是为闪电蘑菇制作鼠标启动器、现阶段来源归属、兼顾其他皮肤、Star 邀请、署名。弹窗提供「★ 为开源仓库点个 Star」与「我已知晓」。
 
@@ -63,7 +93,7 @@
 
 ### 发布、Git 与跨电脑验证
 
-- 夸克网盘尚未上传：目标路径/分享方式待补充。v0.8.0 由下面“构建与分发”生成完整源码对应的运行目录、单文件版与原生桌面菜单载荷。
+- 夸克网盘尚未上传：目标路径/分享方式待补充。v0.8.1 由下面“构建与分发”生成完整源码对应的运行目录、单文件版与原生桌面菜单载荷。
 - Git：已初始化并推送至公开仓库 https://github.com/ly15285252659/cursor-atlas；`.gitignore` 排除构建产物和安装包。
 - 跨电脑：详见交付说明；本机无法实际取得第二台独立硬件/Windows 环境，只做干净用户配置、不同目录的解压运行冒烟，结论限定为可移植性预检，不冒充实机跨电脑测试。
 
@@ -160,7 +190,7 @@ cd "C:\Users\ASUS\Desktop\可视化工作台开发\cursor-atlas"
 powershell -NoProfile -ExecutionPolicy Bypass -File packaging/build.ps1
 ```
 
-`packaging/build.ps1` 生成 onedir `dist\CursorAtlas\` 与 `dist\CursorAtlas-0.8.0-win64.zip`；`packaging/build_portable.ps1` 生成单文件 `dist\portable\CursorAtlas-Portable.exe`，可备份旧版后复制为桌面的 `光标图鉴.exe`，原有 `光标图鉴.lnk` 仍指向该入口。首次运行生成 `Library`、`Cache`；之后直接命中缓存。
+`packaging/build.ps1` 生成 onedir `dist\CursorAtlas\` 与 `dist\CursorAtlas-0.8.1-win64.zip`；`packaging/build_portable.ps1` 生成单文件 `dist\portable\CursorAtlas-Portable.exe`，可备份旧版后复制为桌面的 `光标图鉴.exe`，原有 `光标图鉴.lnk` 仍指向该入口。首次运行生成 `Library`、`Cache`；之后直接命中缓存。
 
 桌面一级右键入口需要额外编译原生组件（Visual Studio 2022/2026 Build Tools 的 MSVC x64、Windows SDK、CMake、Ninja）：
 

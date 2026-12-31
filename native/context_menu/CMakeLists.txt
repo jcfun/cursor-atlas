@@ -21,3 +21,6 @@ target_link_libraries(CursorAtlasContextMenu PRIVATE shlwapi ole32)
 # Windows 11 builds. It uses undocumented system interfaces; see its source.
 add_executable(CursorAtlasMenuPlacement advanced/MenuPlacement.cpp)
 target_link_libraries(CursorAtlasMenuPlacement PRIVATE windowsapp advapi32)
+
+add_executable(CursorAtlasUpdater ../updater/CursorAtlasUpdater.cpp)
+target_compile_options(CursorAtlasUpdater PRIVATE /utf-8 /EHsc)

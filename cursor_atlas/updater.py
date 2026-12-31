@@ -15,6 +15,15 @@ from .project_info import repository_url, update_api_url
 
 
 @dataclass
+class UpdateAsset:
+    name: str
+    url: str
+    size: int = 0
+    digest: str = ""
+    api_url: str = ""
+
+
+@dataclass
 class UpdateResult:
     status: str
     current_version: str
@@ -24,6 +33,7 @@ class UpdateResult:
     published_at: str = ""
     source_url: str = ""
     message: str = ""
+    assets: tuple[UpdateAsset, ...] = ()
 
 
 def parse_version(text: str) -> tuple[int, ...]:
@@ -38,6 +48,35 @@ def is_newer(latest: str, current: str) -> bool:
     a, b = parse_version(latest), parse_version(current)
     length = max(len(a), len(b))
     return bool(a) and a + (0,) * (length - len(a)) > b + (0,) * (length - len(b))
+
+
+def summarize_release_notes(notes: str, *, max_items: int = 5, max_chars: int = 96) -> list[str]:
+    """Turn a Markdown release body into a few short, plain-language bullets."""
+
+    result: list[str] = []
+    link = re.compile(r"!?\[([^\]]+)\]\([^)]+\)")
+    for raw in str(notes or "").splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", "```", "~~~", "---", "***", "!", "<", "|")):
+            continue
+        if re.fullmatch(r"\[[^\]]+\]\([^)]+\)[.。]?", line):
+            continue
+        line = re.sub(r"^[-*+]\s+(?:\[[ xX]\]\s*)?", "", line)
+        line = re.sub(r"^\d+[.)]\s+", "", line)
+        if re.fullmatch(r"!?\[[^\]]+\]\([^)]+\)[.。]?", line):
+            continue
+        line = link.sub(r"\1", line)
+        line = line.replace("**", "").replace("__", "").replace("`", "")
+        line = re.sub(r"\s+", " ", line).strip()
+        if not line or line.startswith(("http://", "https://")):
+            continue
+        if len(line) > max_chars:
+            line = line[: max(1, max_chars - 1)].rstrip() + "…"
+        if line not in result:
+            result.append(line)
+        if len(result) >= max_items:
+            break
+    return result
 
 
 def repository_parts(url: str) -> tuple[str, str, str]:
@@ -128,5 +167,16 @@ def check_for_update(
         str(release.get("published_at") or release.get("created_at") or ""),
         active_endpoint if not release.get("html_url") else endpoint,
     )
+    assets: list[UpdateAsset] = []
+    if isinstance(release.get("assets"), list):
+        for item in release["assets"]:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "")
+            url = str(item.get("browser_download_url") or "")
+            if not name or not url:
+                continue
+            assets.append(UpdateAsset(name, url, int(item.get("size") or 0), str(item.get("digest") or ""), str(item.get("url") or "")))
+    result.assets = tuple(assets)
     result.message = f"发现新版本 v{latest}，可前往上游仓库获取。" if result.status == "update_available" else f"当前已是最新版本 v{current_version}。"
     return result

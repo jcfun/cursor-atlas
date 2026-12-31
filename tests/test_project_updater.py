@@ -72,7 +72,17 @@ class UpdaterTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
 
     def test_current_package_version(self):
-        self.assertEqual(__version__, "0.8.0")
+        self.assertEqual(__version__, "0.8.1")
+
+    def test_release_notes_are_summarized_as_short_plain_bullets(self):
+        notes = "# 标题\n\n## 新功能\n- **自动检查更新**：启动后静默检查。\n- 修复[菜单关闭](https://example.invalid)。\n- `更新公告`只弹一次。\n1. 第四项\n- 第五项\n- 第六项不应出现\n"
+        items = updater.summarize_release_notes(notes, max_items=5, max_chars=40)
+        self.assertEqual(items[0], "自动检查更新：启动后静默检查。")
+        self.assertEqual(items[1], "修复菜单关闭。")
+        self.assertIn("更新公告只弹一次。", items)
+        self.assertEqual(len(items), 5)
+        self.assertTrue(all(len(item) <= 40 for item in items))
+        self.assertFalse(any("第六项" in item or "example.invalid" in item for item in items))
 
 
 if __name__ == "__main__":

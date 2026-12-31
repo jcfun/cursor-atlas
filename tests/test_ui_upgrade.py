@@ -10,8 +10,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from cursor_atlas import ui
+from cursor_atlas import __version__, ui
 from cursor_atlas.models import CatalogReport, ROLE_ORDER, SchemeRecord, SchemeVariant, SkinCard, SourceRef
+from cursor_atlas.updater import UpdateResult, summarize_release_notes
 
 
 def _fake_report(total: int, parent: Path) -> CatalogReport:
@@ -62,7 +63,7 @@ class UpgradeUiTests(unittest.TestCase):
     def setUp(self):
         self._temp = tempfile.TemporaryDirectory()
         self.base = Path(self._temp.name)
-        self._env = mock.patch.dict(os.environ, {"LOCALAPPDATA": str(self.base / "Local"), "USERPROFILE": str(self.base / "Home")})
+        self._env = mock.patch.dict(os.environ, {"LOCALAPPDATA": str(self.base / "Local"), "USERPROFILE": str(self.base / "Home"), "CURSOR_ATLAS_DISABLE_AUTO_UPDATE": "1"})
         self._env.start()
         self.report = _fake_report(18, self.base / "source")
         try:
@@ -163,6 +164,29 @@ class UpgradeUiTests(unittest.TestCase):
         self.assertEqual(original.read_bytes(), b"source must stay")
         self.assertEqual(len(self.report.cards), 18)
 
+    def test_recent_menu_dismisses_on_non_delete_press_but_keeps_delete_clickable(self):
+        record = self.report.cards[0].primary
+        self.app._open_recent_menu(SimpleNamespace(x_root=200, y_root=200), record)
+        menu = self.app._popup
+        self.assertIsInstance(menu, ui.ActionMenu)
+        menu._buttons_down = (False, False, False)
+        outside = (menu._screen_x + menu.width + 80, menu._screen_y + menu.height + 40)
+        with mock.patch.object(menu, "_pointer_buttons_down", return_value=(True, False, False)), mock.patch.object(menu, "_pointer_position", return_value=outside):
+            menu._poll_outside()
+        self.assertTrue(menu._closed)
+        self.assertIsNone(self.app._popup)
+        self.assertEqual(len(self.report.cards), 18)  # dismissal alone changes nothing
+        self.app._open_recent_menu(SimpleNamespace(x_root=200, y_root=200), record)
+        menu = self.app._popup
+        menu._buttons_down = (False, False, False)
+        left, top, right, bottom = menu._delete_rects[0]
+        inside = ((left + right) // 2, (top + bottom) // 2)
+        with mock.patch.object(menu, "_pointer_buttons_down", return_value=(True, False, False)), mock.patch.object(menu, "_pointer_position", return_value=inside):
+            menu._poll_outside()
+        self.assertFalse(menu._closed)
+        self.assertIs(self.app._popup, menu)
+        menu.close()
+
     def test_drawer_and_right_click_detail_expose_red_real_delete(self):
         uid = self.report.cards[0].uid
         self.app._select_card(uid)
@@ -215,6 +239,79 @@ class UpgradeUiTests(unittest.TestCase):
         self.assertEqual(chosen, self.report.cards[1].primary.scheme_name)
         self.assertEqual([name for name, _size in calls], [self.report.cards[1].primary.scheme_name])
         self.assertGreaterEqual(calls[0][1], 32)
+
+    def test_update_announcement_is_brief_and_acknowledged_once_per_version(self):
+        result = UpdateResult(
+            "update_available",
+            __version__,
+            "9.9.9",
+            release_url="https://github.com/ly15285252659/cursor-atlas/releases/tag/v9.9.9",
+            notes="# 光标图鉴 v9.9.9\n- 新增**启动更新公告**\n- 修复 `最近使用` 菜单关闭\n[完整说明](https://example.invalid)",
+        )
+        self.app._update_result = result
+        self.app._maybe_show_update_notice()
+        self.root.update()
+        dialog = self.app._update_dialog
+        self.assertIsNotNone(dialog)
+        texts = [dialog.canvas.itemcget(item, "text") for item in dialog.canvas.find_all() if dialog.canvas.type(item) == "text"]
+        self.assertIn("发现新版本 v9.9.9", texts)
+        self.assertIn("本次更新", texts)
+        self.assertTrue(any("启动更新公告" in text for text in texts))
+        self.assertTrue(any("最近使用" in text for text in texts))
+        self.assertFalse(any("光标图鉴 v9.9.9" in text for text in texts))
+        self.assertFalse(any("https://example.invalid" in text for text in texts))
+        # Asking to present again while open only lifts the same dialog.
+        self.app._maybe_show_update_notice()
+        self.assertIs(self.app._update_dialog, dialog)
+        dialog.acknowledge()
+        self.root.update()
+        self.assertIsNone(self.app._update_dialog)
+        prefs = json.loads(self.app._prefs_path.read_text(encoding="utf-8"))
+        self.assertEqual(prefs["update_notice_ack_version"], "9.9.9")
+        # The same release must never pop up again.
+        self.app._maybe_show_update_notice()
+        self.assertIsNone(self.app._update_dialog)
+        # A later release is a new announcement and may be shown once.
+        self.app._update_result = UpdateResult("update_available", __version__, "10.0.0", release_url=result.release_url, notes="- 新版本")
+        self.app._maybe_show_update_notice()
+        self.root.update()
+        self.assertIsNotNone(self.app._update_dialog)
+        self.app._update_dialog.acknowledge()
+
+    def test_update_dialog_primary_action_opens_upstream_and_acknowledges(self):
+        from cursor_atlas.self_update import DownloadedUpdate
+
+        url = "https://github.com/ly15285252659/cursor-atlas/releases/tag/v9.9.9"
+        result = UpdateResult("update_available", __version__, "9.9.9", release_url=url, notes="- 更新内容")
+        dialog = ui.UpdateNoticeDialog(self.app, result)
+        fake = DownloadedUpdate(Path(self.base) / "update.exe", "CursorAtlas-9.9.9-win64-portable.exe", "a" * 64, "https://api.github.com/asset", "portable")
+        with mock.patch("cursor_atlas.ui.runtime_channel", return_value="portable"), mock.patch("cursor_atlas.ui.download_update", return_value=fake) as download, mock.patch("cursor_atlas.ui.stage_update") as stage, mock.patch.object(self.app, "_on_close"):
+            dialog.start_update()
+            deadline = time.monotonic() + 3
+            while not dialog._done and time.monotonic() < deadline:
+                self.root.update()
+                time.sleep(0.01)
+            self.root.update()
+        download.assert_called_once()
+        stage.assert_called_once_with(fake, result)
+        self.assertEqual(self.app._update_notice_ack_version, "9.9.9")
+        prefs = json.loads(self.app._prefs_path.read_text(encoding="utf-8"))
+        self.assertEqual(prefs["update_notice_ack_version"], "9.9.9")
+        self.assertTrue(dialog._done)
+        dialog._close()
+
+    def test_background_update_check_shows_popup_without_busy_toast(self):
+        result = UpdateResult("update_available", __version__, "12.3.4", release_url="https://github.com/ly15285252659/cursor-atlas/releases/tag/v12.3.4", notes="- 自动检查发现的新版本")
+        with mock.patch("cursor_atlas.ui.check_for_update", return_value=result) as check:
+            self.app._start_update_check(manual=False)
+            deadline = time.monotonic() + 3
+            while self.app._update_dialog is None and time.monotonic() < deadline:
+                self.root.update()
+                time.sleep(0.01)
+        check.assert_called_once_with()
+        self.assertIsNotNone(self.app._update_dialog)
+        self.assertIsNone(self.app._toast)
+        self.app._update_dialog._close()
 
 
 if __name__ == "__main__":

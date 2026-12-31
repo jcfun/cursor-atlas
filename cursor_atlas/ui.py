@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+from ctypes import wintypes
 import json
 import math
 import os
@@ -33,7 +34,8 @@ from .project_info import (
     SKIN_AUTHOR_BILI_URL, SKIN_AUTHOR_NAME, repository_configured, repository_url,
 )
 from .lock_state import CursorLock, clear_lock, enforce_if_locked, read_lock, register_startup_guard, remove_startup_guard, save_lock, startup_guard_command, guard_command
-from .updater import UpdateResult, api_endpoint, check_for_update
+from .updater import UpdateResult, api_endpoint, check_for_update, summarize_release_notes
+from .self_update import UpdateInstallError, download_update, runtime_channel, stage_update
 from .win_cursors import read_active_cursors
 from .catalog import EDITION_LABELS, discover_roots, scan_catalog
 from .deletion import DeleteError, DeletePlan, build_delete_plan, execute_delete_plan, format_size, remove_recent_history
@@ -364,6 +366,10 @@ class ActionMenu:
         self.app = app
         self.theme = app.theme
         self.items = items
+        self._closed = False
+        self._outside_job: str | None = None
+        self._delete_rects: list[tuple[int, int, int, int]] = []
+        self._buttons_down = (False, False, False)
         self.width = width
         self.pad = 8
         self.row_h = 40
@@ -381,6 +387,7 @@ class ActionMenu:
         screen_w, screen_h = app.root.winfo_screenwidth(), app.root.winfo_screenheight()
         px = max(6, min(int(x), screen_w - self.width - 6))
         py = max(6, min(int(y), screen_h - self.height - 10))
+        self._screen_x, self._screen_y = px, py
         self.top = tk.Toplevel(app.root)
         self.top.overrideredirect(True)
         self.top.configure(bg=self.theme.panel)
@@ -396,15 +403,61 @@ class ActionMenu:
         self.canvas.bind("<Button-1>", lambda _e: self.top.after_idle(self.close), add="+")
         self.top.protocol("WM_DELETE_WINDOW", self.close)
         try:
-            self.top.grab_set()
             self.top.focus_force()
         except tk.TclError:
             pass
+        if sys.platform == "win32":
+            # Do not hold a Tk grab: a click outside should dismiss the menu
+            # (and may still reach the control underneath). Global button
+            # polling also catches clicks on the desktop or in other apps.
+            self._buttons_down = self._pointer_buttons_down()
+            self._schedule_outside_poll()
+
+    @staticmethod
+    def _pointer_buttons_down() -> tuple[bool, bool, bool]:
+        try:
+            user32 = ctypes.windll.user32
+            user32.GetAsyncKeyState.restype = ctypes.c_short
+            return tuple(bool(user32.GetAsyncKeyState(vk) & 0x8000) for vk in (0x01, 0x02, 0x04))  # type: ignore[return-value]
+        except Exception:
+            return False, False, False
+
+    @staticmethod
+    def _pointer_position() -> tuple[int, int]:
+        point = wintypes.POINT()
+        ctypes.windll.user32.GetCursorPos(ctypes.byref(point))
+        return int(point.x), int(point.y)
+
+    def _schedule_outside_poll(self) -> None:
+        if not self._closed:
+            self._outside_job = self.app.root.after(18, self._poll_outside)
+
+    def _inside_delete(self, position: tuple[int, int]) -> bool:
+        x, y = position
+        return any(left <= x <= right and top <= y <= bottom for left, top, right, bottom in self._delete_rects)
+
+    def _poll_outside(self) -> None:
+        self._outside_job = None
+        if self._closed:
+            return
+        current = self._pointer_buttons_down()
+        pressed = any(now and not before for now, before in zip(current, self._buttons_down))
+        if pressed and not self._inside_delete(self._pointer_position()):
+            self.close()
+            return
+        self._buttons_down = current
+        self._schedule_outside_poll()
 
     def close(self) -> None:
         if getattr(self, "_closed", False):
             return
         self._closed = True
+        if self._outside_job is not None:
+            try:
+                self.app.root.after_cancel(self._outside_job)
+            except (tk.TclError, ValueError):
+                pass
+            self._outside_job = None
         try:
             self.top.grab_release()
         except tk.TclError:
@@ -438,6 +491,7 @@ class ActionMenu:
             fg, hover_bg, outline = (danger, danger_bg, danger_line) if is_danger else (p.text, p.accent_dark, p.accent_line)
             shape = rounded(c, 6, y + 1, w - 6, y + self.row_h - 2, 9, fill=p.panel, outline=p.border, width=1, tags=(tag,))
             if is_danger:
+                self._delete_rects.append((self._screen_x + 6, self._screen_y + y + 1, self._screen_x + w - 6, self._screen_y + y + self.row_h - 2))
                 c.create_text(23, y + self.row_h / 2, text="●", font=ui_font(8, "bold"), fill=fg, tags=(tag,))
                 c.create_text(41, y + self.row_h / 2, text=label, font=ui_font(11, "bold"), fill=fg, anchor="w", tags=(tag,))
             else:
@@ -592,6 +646,182 @@ class DeveloperNoticeDialog:
             self.app._notice_dialog = None
 
 
+class UpdateNoticeDialog:
+    """One-time release announcement. Acknowledgement is keyed by version."""
+
+    def __init__(self, app: "CursorAtlasApp", result: UpdateResult):
+        self.app = app
+        self.result = result
+        self.theme = app.theme
+        self._closed = False
+        self._downloading = False
+        self._done = False
+        self._poll_job: str | None = None
+        self._messages: queue.Queue[tuple[Any, ...]] = queue.Queue()
+        p = self.theme
+        self.items = summarize_release_notes(result.notes, max_items=5, max_chars=110)
+        if not self.items:
+            self.items = ["上游已发布新版本，包含体验改进与问题修复。"]
+        self.w = 720
+        self.h = max(470, 176 + len(self.items) * 42 + 132)
+        self.top = tk.Toplevel(app.root)
+        self.top.withdraw()
+        self.top.title(f"发现新版本 v{result.latest_version} · 光标图鉴")
+        self.top.configure(bg=p.bg)
+        self.top.resizable(False, False)
+        self.top.transient(app.root)
+        x = app.root.winfo_rootx() + max(0, (app.width - self.w) // 2)
+        y = app.root.winfo_rooty() + max(0, (app.height - self.h) // 2)
+        self.top.geometry(f"{self.w}x{self.h}+{x}+{y}")
+        self.canvas = tk.Canvas(self.top, width=self.w, height=self.h, bg=p.bg, highlightthickness=0)
+        self.canvas.pack(fill="both", expand=True)
+        self.note_id: int | None = None
+        self._draw()
+        self.top.protocol("WM_DELETE_WINDOW", self.acknowledge)
+        self.top.bind("<Escape>", lambda _e: self.acknowledge())
+        self.top.deiconify()
+        self.top.lift()
+        apply_titlebar(self.top, p.dark)
+        try:
+            self.top.grab_set()
+            self.top.focus_force()
+        except tk.TclError:
+            pass
+
+    def _draw(self) -> None:
+        c, p, w, h = self.canvas, self.theme, self.w, self.h
+        c.create_rectangle(0, 0, w, 8, fill=p.accent, outline="")
+        rounded(c, 44, 38, 102, 96, 17, fill=p.accent_dark, outline=p.accent_line, width=1)
+        c.create_text(73, 65, text="↑", font=ui_font(24, "bold", FONT_LATIN), fill=p.accent, anchor="center")
+        c.create_text(122, 52, text=f"发现新版本 v{self.result.latest_version}", font=ui_font(24, "bold"), fill=p.text, anchor="w")
+        c.create_text(123, 86, text=f"当前 v{self.result.current_version}  ·  上游开源仓库已发布更新", font=ui_font(10), fill=p.dim, anchor="w")
+        c.create_line(46, 120, w - 46, 120, fill=p.border, width=1)
+        c.create_text(48, 145, text="本次更新", font=ui_font(13, "bold"), fill=p.accent_text, anchor="w")
+        y = 181.0
+        item_font = ui_font(12)
+        for text in self.items:
+            c.create_oval(52, y + 7, 59, y + 14, fill=p.accent, outline="")
+            c.create_text(72, y, text=clip_text(text, item_font, w - 122), font=item_font, fill=p.text, anchor="nw")
+            y += 42
+        note_y = y + 8
+        self.note_id = c.create_text(48, note_y, text="点击“立即更新”将自动下载、校验并覆盖安装，完成后自动重启新版。", font=ui_font(10), fill=p.dim, anchor="nw", width=w - 96)
+        by1, by2 = h - 78, h - 32
+        close_tag, go_tag = "update_ack", "update_go"
+        close_shape = rounded(c, 44, by1, 206, by2, 23, fill=p.panel, outline=p.border_strong, width=1, tags=(close_tag,))
+        c.create_text(125, (by1 + by2) / 2, text="知道了", font=ui_font(11, "bold"), fill=p.dim, tags=(close_tag,))
+        c.tag_bind(close_tag, "<Button-1>", lambda _e: self.acknowledge())
+        c.tag_bind(close_tag, "<Enter>", lambda _e: (c.itemconfigure(close_shape, fill=p.panel_hover, outline=p.accent_line), c.configure(cursor="hand2")))
+        c.tag_bind(close_tag, "<Leave>", lambda _e: (c.itemconfigure(close_shape, fill=p.panel, outline=p.border_strong), c.configure(cursor="")))
+        go_shape = rounded(c, w - 230, by1, w - 44, by2, 23, fill=p.accent, outline=p.accent, width=1, tags=(go_tag,))
+        self.go_text_id = c.create_text(w - 137, (by1 + by2) / 2, text="立即更新", font=ui_font(12, "bold"), fill=p.on_accent, tags=(go_tag,))
+        c.tag_bind(go_tag, "<Button-1>", lambda _e: self.start_update())
+        c.tag_bind(go_tag, "<Enter>", lambda _e: (c.itemconfigure(go_shape, fill=p.accent_text, outline=p.text), c.configure(cursor="hand2")))
+        c.tag_bind(go_tag, "<Leave>", lambda _e: (c.itemconfigure(go_shape, fill=p.accent, outline=p.accent), c.configure(cursor="")))
+
+    def start_update(self) -> None:
+        if self._closed or self._downloading or self._done:
+            return
+        self._downloading = True
+        p = self.theme
+        try:
+            self.canvas.itemconfigure(self.note_id, text="正在连接上游更新源并测速下载…", fill=p.accent_text)
+            self.canvas.itemconfigure(self.go_text_id, text="正在下载…", fill=p.faint)
+        except tk.TclError:
+            pass
+        channel = runtime_channel()
+
+        def worker() -> None:
+            try:
+                downloaded = download_update(self.result, channel, progress=lambda got, total: self._messages.put(("progress", got, total)))
+                self._messages.put(("staging", downloaded.path.name))
+                if channel == "source":
+                    self._messages.put(("source", str(downloaded.path)))
+                    return
+                stage_update(downloaded, self.result)
+            except Exception as exc:
+                self._messages.put(("error", str(exc)))
+            else:
+                self._messages.put(("ready",))
+
+        threading.Thread(target=worker, name="cursor-atlas-download-update", daemon=True).start()
+        self._poll_update()
+
+    def _poll_update(self) -> None:
+        self._poll_job = None
+        if self._closed:
+            return
+        p = self.theme
+        try:
+            while True:
+                message = self._messages.get_nowait()
+                kind = message[0]
+                if kind == "progress":
+                    got, total = int(message[1]), int(message[2])
+                    if total > 0:
+                        percent = min(100, int(got * 100 / total))
+                        text = f"正在下载更新包 {percent}% · {got / 1048576:.1f} / {total / 1048576:.1f} MB"
+                    else:
+                        text = f"正在下载更新包 · 已接收 {got / 1048576:.1f} MB"
+                    self.canvas.itemconfigure(self.note_id, text=text, fill=p.accent_text)
+                elif kind == "staging":
+                    self.canvas.itemconfigure(self.note_id, text="下载完成并通过 SHA-256 校验，正在准备覆盖安装…", fill=p.accent_text)
+                elif kind == "ready":
+                    self._done = True
+                    self._downloading = False
+                    self.app._acknowledge_update(self.result.latest_version)
+                    self.canvas.itemconfigure(self.note_id, text="更新已准备就绪，正在关闭旧版、覆盖安装并自动重启…", fill=p.green)
+                    self.canvas.itemconfigure(self.go_text_id, text="正在安装…", fill=p.green)
+                    self.top.after(350, self._finish_restart)
+                    return
+                elif kind == "source":
+                    self._downloading = False
+                    self._done = True
+                    self.app._acknowledge_update(self.result.latest_version)
+                    self.canvas.itemconfigure(self.note_id, text="更新包已下载并通过校验（源码运行不覆盖开发目录）：" + clip_text(str(message[1]), ui_font(9), self.w - 100, middle=True), fill=p.green)
+                    return
+                elif kind == "error":
+                    self._downloading = False
+                    self.canvas.itemconfigure(self.note_id, text="更新失败：" + clip_text(str(message[1]), ui_font(10), self.w - 100), fill=p.warning)
+                    self.canvas.itemconfigure(self.go_text_id, text="重试更新", fill=p.on_accent)
+        except queue.Empty:
+            pass
+        if not self._done:
+            self._poll_job = self.top.after(70, self._poll_update)
+
+    def _finish_restart(self) -> None:
+        if self._closed:
+            return
+        self.app._acknowledge_update(self.result.latest_version)
+        self.app._on_close()
+
+    def acknowledge(self) -> None:
+        if self._closed or self._downloading or self._done:
+            return
+        self.app._acknowledge_update(self.result.latest_version)
+        self._close()
+
+    def _close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._poll_job is not None:
+            try:
+                self.top.after_cancel(self._poll_job)
+            except (tk.TclError, ValueError):
+                pass
+            self._poll_job = None
+        try:
+            self.top.grab_release()
+        except tk.TclError:
+            pass
+        try:
+            self.top.destroy()
+        except tk.TclError:
+            pass
+        if self.app._update_dialog is self:
+            self.app._update_dialog = None
+
+
 class CursorAtlasApp:
     TOPBAR_H = 86
     STATUS_H = 32
@@ -621,7 +851,11 @@ class CursorAtlasApp:
         self._notice_dialog: DeveloperNoticeDialog | None = None
         self._update_results: queue.Queue[tuple[UpdateResult | None, BaseException | None]] = queue.Queue()
         self._update_checking = False
+        self._update_check_manual = False
         self._update_result: UpdateResult | None = None
+        self._update_dialog: UpdateNoticeDialog | None = None
+        self._update_notice_ack_version = ""
+        self._auto_update_job: str | None = None
         self._developer_notice_ack = False
         self._lock = CursorLock()
         self._lock_error = ""
@@ -744,6 +978,8 @@ class CursorAtlasApp:
         if not self._developer_notice_ack:
             self.root.after(320, self._maybe_show_developer_notice)
         self._lock_watchdog_job = self.root.after(1000, self._lock_watchdog)
+        if os.environ.get("CURSOR_ATLAS_DISABLE_AUTO_UPDATE") != "1":
+            self._auto_update_job = self.root.after(1300, self._auto_check_updates)
 
     def _prefs_file(self) -> Path:
         local = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
@@ -758,6 +994,7 @@ class CursorAtlasApp:
             preset = data.get("font_preset", "standard")
             self._font_preset = preset if preset in FONT_PRESETS else "standard"
             self._developer_notice_ack = bool(data.get("developer_notice_ack", False))
+            self._update_notice_ack_version = str(data.get("update_notice_ack_version", "") or "")
             self._extra_roots = [str(x) for x in data.get("extra_roots", []) if Path(str(x)).is_dir()]
         except (OSError, ValueError, TypeError):
             pass
@@ -766,7 +1003,7 @@ class CursorAtlasApp:
     def _save_prefs(self) -> None:
         try:
             self._prefs_path.parent.mkdir(parents=True, exist_ok=True)
-            payload = {"favorites": sorted(self._favorites), "recent": self._recent[:5], "scene": self._scene, "font_preset": self._font_preset, "developer_notice_ack": self._developer_notice_ack, "extra_roots": self._extra_roots}
+            payload = {"favorites": sorted(self._favorites), "recent": self._recent[:5], "scene": self._scene, "font_preset": self._font_preset, "developer_notice_ack": self._developer_notice_ack, "update_notice_ack_version": self._update_notice_ack_version, "extra_roots": self._extra_roots}
             temp = self._prefs_path.with_suffix(".tmp")
             temp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
             os.replace(temp, self._prefs_path)
@@ -1135,6 +1372,8 @@ class CursorAtlasApp:
             self._instance_server = None
         if self._notice_dialog is not None:
             self._notice_dialog.close_without_ack()
+        if self._update_dialog is not None:
+            self._update_dialog._close()
         self._cancel_stage()
         self._stop_spinner()
         self._cancel_job("_drawer_slide_job")
@@ -1146,6 +1385,7 @@ class CursorAtlasApp:
                 pass
             self._detail = None
         self._cancel_job("_toast_job")
+        self._cancel_job("_auto_update_job")
         self._cancel_job("_poll_job")
         self._cancel_job("_lock_watchdog_job")
         try:
@@ -1263,18 +1503,26 @@ class CursorAtlasApp:
                 self._render_report(self.report)
 
     def _check_updates(self, _event: Any = None) -> None:
+        self._start_update_check(manual=True)
+
+    def _auto_check_updates(self) -> None:
+        self._auto_update_job = None
         if self._update_checking:
             return
+        self._start_update_check(manual=False)
+
+    def _start_update_check(self, manual: bool) -> None:
+        if self._update_checking:
+            return
+        self._update_check_manual = manual
         if not api_endpoint():
-            self._update_result = check_for_update()
-            self._set_toast("error", self._update_result.message, 6500)
-            if self.report is not None:
-                self._render_report(self.report)
+            self._finish_update_check(check_for_update(), None)
             return
         self._update_checking = True
-        self._set_toast("info", "正在向开源仓库检查更新…", None)
-        if self.report is not None:
-            self._render_report(self.report)
+        if manual:
+            self._set_toast("info", "正在向开源仓库检查更新…", None)
+            if self.report is not None:
+                self._render_report(self.report)
 
         def worker() -> None:
             try:
@@ -1292,15 +1540,48 @@ class CursorAtlasApp:
             self._update_result = UpdateResult("error", __version__, message=f"检查更新失败：{error}")
         else:
             self._update_result = result
-        kind = "success" if self._update_result.status == "update_available" else ("info" if self._update_result.status == "up_to_date" else "error")
-        self._set_toast(kind, self._update_result.message, 6000)
-        if self.report is not None:
+        manual = self._update_check_manual
+        if manual:
+            kind = "success" if self._update_result.status == "update_available" else ("info" if self._update_result.status == "up_to_date" else "error")
+            self._set_toast(kind, self._update_result.message, 6000)
+            if self.report is not None:
+                self._render_report(self.report)
+        elif self.report is not None and self._nav == "settings":
             self._render_report(self.report)
+        if self._update_result.status == "update_available":
+            self._maybe_show_update_notice()
+
+    def _maybe_show_update_notice(self) -> None:
+        result = self._update_result
+        if result is None or result.status != "update_available" or not result.latest_version:
+            return
+        if result.latest_version == self._update_notice_ack_version:
+            return
+        if self._update_dialog is not None:
+            try:
+                if self._update_dialog.top.winfo_exists():
+                    self._update_dialog.top.lift()
+                    return
+            except tk.TclError:
+                self._update_dialog = None
+        if self._notice_dialog is not None:
+            try:
+                if self._notice_dialog.top.winfo_exists():
+                    self.root.after(500, self._maybe_show_update_notice)
+                    return
+            except tk.TclError:
+                self._notice_dialog = None
+        self._update_dialog = UpdateNoticeDialog(self, result)
+
+    def _acknowledge_update(self, version: str) -> None:
+        self._update_notice_ack_version = str(version)
+        self._save_prefs()
 
     def _open_update_target(self, _event: Any = None) -> None:
         result = self._update_result
         if result is not None and result.status == "update_available" and result.release_url.startswith(("https://", "http://")):
-            self._launch_url(result.release_url)
+            if self._launch_url(result.release_url):
+                self._acknowledge_update(result.latest_version)
         else:
             self._check_updates()
 
@@ -2553,7 +2834,7 @@ class CursorAtlasApp:
         elif self._update_result is not None:
             result = self._update_result
             if result.status == "update_available":
-                update_title, update_desc, update_action = f"发现新版本 v{result.latest_version} · 查看更新", f"当前 v{__version__} · 点击前往上游仓库", self._open_update_target
+                update_title, update_desc, update_action = f"发现新版本 v{result.latest_version} · 前往上游更新", f"当前 v{__version__} · 点击打开上游发布页下载新版", self._open_update_target
             elif result.status == "up_to_date":
                 update_title, update_desc = f"当前已是最新版本 v{__version__}", f"上游检查完成 · {result.message}"
             elif result.status == "error":

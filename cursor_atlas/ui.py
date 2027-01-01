@@ -2728,7 +2728,11 @@ class CursorAtlasApp:
         initial = self._source_roots[0] if self._source_roots else str(Path.home() / "Desktop")
         chosen = filedialog.askdirectory(parent=self.root, initialdir=initial, mustexist=True, title="选择只读扫描目录")
         if chosen:
-            self.start_scan([chosen])
+            resolved = str(Path(chosen).resolve())
+            # 记住手动选择的扫描目录，下次启动继续扫描它（替换旧的额外目录）。
+            self._extra_roots = [resolved]
+            self._save_prefs()
+            self.start_scan([resolved])
 
     def request_apply(self, record: SchemeRecord, cursor_size: int | None = None) -> None:
         target_size = self._cursor_size if cursor_size is None else int(cursor_size)

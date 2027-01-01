@@ -90,6 +90,28 @@ class UpgradeUiTests(unittest.TestCase):
         self._env.stop()
         self._temp.cleanup()
 
+    def test_theme_toggle_persists_across_restart(self):
+        self.app.toggle_theme("light")
+        self.root.update()
+        self.assertEqual(self.app.theme_name, "light")
+        self.assertIs(self.app.theme, ui.THEMES["light"])
+        self.assertEqual(json.loads(self.app._prefs_path.read_text(encoding="utf-8"))["theme"], "light")
+        self.app._on_close()
+        self.root.update()
+        second_root = tk.Tk()
+        try:
+            with mock.patch("cursor_atlas.ui.scan_workspace", return_value=self.report):
+                restarted = ui.CursorAtlasApp(second_root, initial_scan=[str(self.base / "source")], view_mode="half")
+            self.assertEqual(restarted.theme_name, "light")
+            self.assertIs(restarted.theme, ui.THEMES["light"])
+            restarted._developer_notice_ack = True
+            restarted._on_close()
+        finally:
+            try:
+                second_root.destroy()
+            except tk.TclError:
+                pass
+
     def test_scroll_moves_header_search_and_cards_together_without_overlap(self):
         canvas = self.app.canvas
         self.assertGreater(self.app._grid_max_scroll, self.app.TOPBAR_H)

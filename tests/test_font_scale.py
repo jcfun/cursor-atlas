@@ -9,6 +9,26 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from cursor_atlas import ui
 
 
+def _glyph_bounds(canvas, tag: str) -> tuple[float, float, float, float]:
+    """按几何坐标（含线宽/描边外扩）计算画布元素的真实视觉包围盒。"""
+    xs: list[float] = []
+    ys: list[float] = []
+    for item in canvas.find_withtag(tag):
+        kind = canvas.type(item)
+        co = canvas.coords(item)
+        pad = float(canvas.itemcget(item, "width") or 0.0) / 2.0 if kind in ("line", "oval") else 0.0
+        if kind == "oval":
+            xs.extend((co[0] - pad, co[2] + pad))
+            ys.extend((co[1] - pad, co[3] + pad))
+        elif kind == "line":
+            xs.extend((min(co[0], co[2]) - pad, max(co[0], co[2]) + pad))
+            ys.extend((min(co[1], co[3]) - pad, max(co[1], co[3]) + pad))
+        else:
+            xs.extend(co[0::2])
+            ys.extend(co[1::2])
+    return min(xs), min(ys), max(xs), max(ys)
+
+
 class FontScaleOptionsTest(unittest.TestCase):
     def test_options_range_and_steps(self) -> None:
         self.assertEqual(ui.FONT_PERCENT_OPTIONS, (90, 100, 125, 150, 175, 200, 225, 250))
@@ -130,11 +150,10 @@ class FontLayoutTest(unittest.TestCase):
                 widths: list[int] = []
                 heights: list[int] = []
                 for key in ui._NAV_ICONS:
-                    icon_box = canvas.bbox(f"nav_icon_{key}")
+                    icon_box = _glyph_bounds(canvas, f"nav_icon_{key}")
                     label_box = canvas.bbox(f"nav_label_{key}")
-                    self.assertIsNotNone(icon_box, key)
                     self.assertIsNotNone(label_box, key)
-                    assert icon_box is not None and label_box is not None
+                    assert label_box is not None
                     width, height = icon_box[2] - icon_box[0], icon_box[3] - icon_box[1]
                     widths.append(width)
                     heights.append(height)
@@ -144,12 +163,92 @@ class FontLayoutTest(unittest.TestCase):
                     self.assertAlmostEqual(icon_cx, expected_cx, delta=1.0, msg=f"{key} @ {percent}%")
                     self.assertLessEqual(abs(icon_cy - label_cy), 1.5, f"{key} @ {percent}% 未与文字垂直居中")
                     self.assertGreaterEqual(label_box[0] - icon_box[2], 6, f"{key} @ {percent}% 图标与文字间距过小")
-                tolerance = max(3, round(icon * 0.12))
+                tolerance = max(3, round(icon * 0.16))
                 self.assertLessEqual(max(widths) - min(widths), tolerance, f"{percent}% 图标宽度不一致: {widths}")
                 self.assertLessEqual(max(heights) - min(heights), tolerance, f"{percent}% 图标高度不一致: {heights}")
                 canvas.destroy()
         finally:
             ui.set_font_scale(1.0)
+
+    def test_nav_icon_glyphs_share_optical_bounds(self) -> None:
+        import tkinter as tk
+
+        try:
+            for percent in (90, 100, 150, 250):
+                ui.set_font_scale(percent / 100.0)
+                icon = ui.nav_icon_size()
+                canvas = tk.Canvas(self.root, width=400, height=400)
+                cx = cy = 150.0
+                extents: dict[str, tuple[float, float, float, float]] = {}
+                for key in ui._NAV_ICONS:
+                    canvas.delete("all")
+                    ui.draw_nav_icon(canvas, key, cx, cy, icon, "#000", tags=("glyph",))
+                    x0, y0, x1, y1 = _glyph_bounds(canvas, "glyph")
+                    extents[key] = (x0, y0, x1, y1)
+                    self.assertAlmostEqual((x0 + x1) / 2, cx, delta=0.6, msg=f"{key} @ {percent}% 水平未居中")
+                    self.assertAlmostEqual((y0 + y1) / 2, cy, delta=0.6, msg=f"{key} @ {percent}% 垂直未居中")
+                    self.assertLessEqual(max(x1 - x0, y1 - y0), icon * 0.92, f"{key} @ {percent}% 超出统一网格")
+                widths = [x1 - x0 for x0, _y0, x1, _y1 in extents.values()]
+                heights = [y1 - y0 for _x0, y0, _x1, y1 in extents.values()]
+                # 实心图标视觉偏重，允许比描边图标略收约 8%，但不能出现明显大小差
+                self.assertLessEqual(max(widths) - min(widths), icon * 0.10, f"{percent}% 图标宽度不一致: {widths}")
+                self.assertLessEqual(max(heights) - min(heights), icon * 0.16, f"{percent}% 图标高度不一致: {heights}")
+                for key, (x0, y0, x1, y1) in extents.items():
+                    self.assertGreaterEqual(min(x1 - x0, y1 - y0), icon * 0.70, f"{key} @ {percent}% 图标偏小")
+                canvas.destroy()
+        finally:
+            ui.set_font_scale(1.0)
+
+    def test_theme_preference_round_trip_and_explicit_override(self) -> None:
+        import json
+        import tempfile
+        from pathlib import Path
+
+        def make_app(prefs: Path, *, explicit: bool) -> "ui.CursorAtlasApp":
+            app = object.__new__(ui.CursorAtlasApp)
+            app._prefs_path = prefs
+            app._favorites = set()
+            app._recent = []
+            app._scene = "desktop"
+            app._font_percent = 100
+            app._developer_notice_ack = True
+            app._update_notice_ack_version = ""
+            app._extra_roots = []
+            app._window_geometry = None
+            app._detail_geometry = None
+            app._theme_explicit = explicit
+            app._saved_theme = None
+            app.theme_name = "dark"
+            app.theme = ui.THEMES["dark"]
+            return app
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prefs = Path(tmp) / "preferences.json"
+            writer = make_app(prefs, explicit=False)
+            writer._save_prefs()
+            self.assertEqual(json.loads(prefs.read_text(encoding="utf-8"))["theme"], "dark")
+            writer.theme_name = "light"
+            writer.theme = ui.THEMES["light"]
+            writer._save_prefs()
+            self.assertEqual(json.loads(prefs.read_text(encoding="utf-8"))["theme"], "light")
+
+            restored = make_app(prefs, explicit=False)
+            restored._load_prefs()
+            restored._adopt_saved_theme()
+            self.assertEqual(restored.theme_name, "light")
+            self.assertIs(restored.theme, ui.THEMES["light"])
+
+            explicit = make_app(prefs, explicit=True)
+            explicit._load_prefs()
+            explicit._adopt_saved_theme()
+            self.assertEqual(explicit.theme_name, "dark")
+
+            # 缺少或损坏的 theme 字段时回退到默认夜间主题，不抛错
+            prefs.write_text(json.dumps({"theme": "neon"}), encoding="utf-8")
+            broken = make_app(prefs, explicit=False)
+            broken._load_prefs()
+            broken._adopt_saved_theme()
+            self.assertEqual(broken.theme_name, "dark")
 
     def test_brand_logo_arrow_is_centered_in_box(self) -> None:
         import tkinter as tk

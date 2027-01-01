@@ -223,9 +223,17 @@ def draw_nav_icon(
     canvas: tk.Canvas, key: str, cx: float, cy: float, size: float, color: str,
     *, tags: tuple[str, ...] = (),
 ) -> None:
-    """在 (cx, cy) 居中绘制侧栏矢量图标，统一 18 单位网格与线宽。"""
+    """在 (cx, cy) 居中绘制侧栏矢量图标，统一 18 单位网格、外接框与描边粗细。
+
+    描边类图标（时钟/圆环/加号/齿轮）外缘统一为 ±7.8 单位；实心类图标
+    （四宫格/星标）视觉更重，外缘略收至 ±7.1 单位，使六个图标看起来等大。
+    """
     k = size / 18.0
-    stroke = max(1.6, size * 0.105)
+    stroke_px = max(1.6, size * 0.105)
+    sw = stroke_px / k
+    outer = 7.8
+    edge = outer - sw / 2.0
+    fill_out = 7.1
 
     def X(u: float) -> float:
         return cx + u * k
@@ -236,52 +244,51 @@ def draw_nav_icon(
     def dot(r: float) -> None:
         canvas.create_oval(X(-r), Y(-r), X(r), Y(r), fill=color, outline="", tags=tags)
 
-    def ring(r: float, width: float = 0.0) -> None:
+    def ring(r: float, width_px: float | None = None) -> None:
         canvas.create_oval(
             X(-r), Y(-r), X(r), Y(r), fill="", outline=color,
-            width=width or stroke, tags=tags,
+            width=width_px or stroke_px, tags=tags,
         )
 
     if key == "all":
-        gap = 2.0
-        span = 7.8
-        cell = (span * 2 - gap) / 2
-        for top in (-span, gap / 2):
-            for left in (-span, gap / 2):
+        gap = 2.2
+        cell = fill_out - gap / 2.0
+        for top in (-fill_out, gap / 2.0):
+            for left in (-fill_out, gap / 2.0):
                 rounded(
-                    canvas, X(left), Y(top), X(left + cell), Y(top + cell), 1.7 * k,
+                    canvas, X(left), Y(top), X(left + cell), Y(top + cell), 1.4 * k,
                     fill=color, outline="", tags=tags,
                 )
     elif key == "recent":
-        ring(7.9)
+        ring(edge)
         canvas.create_line(
-            X(0), Y(-4.6), X(0), Y(0.4), X(3.8), Y(2.5), fill=color, width=stroke,
+            X(0), Y(-4.3), X(0), Y(0.4), X(3.8), Y(2.4), fill=color, width=stroke_px,
             capstyle=tk.ROUND, joinstyle=tk.ROUND, tags=tags,
         )
     elif key == "authors":
-        ring(7.9)
-        dot(2.7)
+        ring(edge)
+        dot(2.8)
     elif key == "favorites":
+        radius = fill_out / math.sin(math.pi * 2 / 5)
         points: list[float] = []
         for index in range(10):
             angle = -math.pi / 2 + index * math.pi / 5
-            radius = 8.6 if index % 2 == 0 else 3.85
-            points.extend((X(math.cos(angle) * radius), Y(math.sin(angle) * radius + 0.75)))
+            r = radius if index % 2 == 0 else radius * 0.46
+            points.extend((X(math.cos(angle) * r), Y(math.sin(angle) * r + 0.71)))
         canvas.create_polygon(points, fill=color, outline="", tags=tags)
     elif key == "import":
-        width = stroke * 1.15
-        arm = 6.2
-        canvas.create_line(X(-arm), Y(0), X(arm), Y(0), fill=color, width=width, capstyle=tk.ROUND, tags=tags)
-        canvas.create_line(X(0), Y(-arm), X(0), Y(arm), fill=color, width=width, capstyle=tk.ROUND, tags=tags)
+        canvas.create_line(X(-edge), Y(0), X(edge), Y(0), fill=color, width=stroke_px, capstyle=tk.ROUND, tags=tags)
+        canvas.create_line(X(0), Y(-edge), X(0), Y(edge), fill=color, width=stroke_px, capstyle=tk.ROUND, tags=tags)
     else:  # settings
-        ring(5.1)
-        ring(1.9, max(1.4, stroke * 0.85))
-        tooth_w = max(1.5, stroke * 1.05)
+        body = 4.4
+        ring(body)
+        ring(1.8, max(1.4, sw * 0.92) * k)
+        tooth_w = max(1.5, sw * 1.02) * k
         for index in range(8):
-            angle = index * math.pi / 4 + math.pi / 8
+            angle = index * math.pi / 4
             canvas.create_line(
-                X(math.cos(angle) * 5.1), Y(math.sin(angle) * 5.1),
-                X(math.cos(angle) * 6.6), Y(math.sin(angle) * 6.6),
+                X(math.cos(angle) * body), Y(math.sin(angle) * body),
+                X(math.cos(angle) * edge), Y(math.sin(angle) * edge),
                 fill=color, width=tooth_w, capstyle=tk.ROUND, tags=tags,
             )
 
@@ -1564,11 +1571,14 @@ class CursorAtlasApp:
     GAP = 18
     SEARCH_HINT = "搜索名称、系列或作者…"
 
-    def __init__(self, root: tk.Tk, initial_scan: str | list[str] | None = None, theme_name: str = "dark", view_mode: str = "half", initial_action: str = ""):
+    def __init__(self, root: tk.Tk, initial_scan: str | list[str] | None = None, theme_name: str | None = None, view_mode: str = "half", initial_action: str = ""):
         self.root = root
         self.initial_scan = initial_scan
         self._initial_action = initial_action
         self._after_scan_toast: tuple[str, str, int] | None = None
+        # 仅在命令行显式指定 --theme 时覆盖记忆值；未指定时优先读取 preferences.json
+        self._theme_explicit = theme_name in THEMES
+        self._saved_theme: str | None = None
         self.theme_name = theme_name if theme_name in THEMES else "dark"
         self.theme = THEMES[self.theme_name]
         self.view_mode = view_mode if view_mode in ("half", "full") else "half"
@@ -1683,6 +1693,7 @@ class CursorAtlasApp:
         self._drawer_slide_offset = 0
         self._stage_parsed: Any = None
         self._load_prefs()
+        self._adopt_saved_theme()
         self._lock = read_lock()
         self._lock_error = self._lock.error
         if self._lock.locked:
@@ -1764,6 +1775,9 @@ class CursorAtlasApp:
             self._developer_notice_ack = bool(data.get("developer_notice_ack", False))
             self._update_notice_ack_version = str(data.get("update_notice_ack_version", "") or "")
             self._extra_roots = [str(x) for x in data.get("extra_roots", []) if Path(str(x)).is_dir()]
+            saved_theme = data.get("theme")
+            if saved_theme in THEMES:
+                self._saved_theme = str(saved_theme)
             self._window_geometry = self._parse_saved_geometry(data.get("window"))
             self._detail_geometry = self._parse_saved_geometry(data.get("detail_window"))
         except (OSError, ValueError, TypeError):
@@ -1771,6 +1785,12 @@ class CursorAtlasApp:
         if self._window_geometry and not self._window_geometry.get("zoomed"):
             self._last_normal_geometry = {k: int(self._window_geometry[k]) for k in ("x", "y", "w", "h")}
         set_font_scale(self._font_percent / 100.0)
+
+    def _adopt_saved_theme(self) -> None:
+        """未在命令行显式指定主题时，恢复上次记忆的界面主题。"""
+        if not getattr(self, "_theme_explicit", False) and self._saved_theme in THEMES:
+            self.theme_name = str(self._saved_theme)
+            self.theme = THEMES[self.theme_name]
 
     @staticmethod
     def _parse_saved_geometry(value: Any) -> dict[str, Any] | None:
@@ -1879,7 +1899,7 @@ class CursorAtlasApp:
     def _save_prefs(self) -> None:
         try:
             self._prefs_path.parent.mkdir(parents=True, exist_ok=True)
-            payload: dict[str, Any] = {"favorites": sorted(self._favorites), "recent": self._recent[:5], "scene": self._scene, "font_percent": self._font_percent, "developer_notice_ack": self._developer_notice_ack, "update_notice_ack_version": self._update_notice_ack_version, "extra_roots": self._extra_roots}
+            payload: dict[str, Any] = {"favorites": sorted(self._favorites), "recent": self._recent[:5], "scene": self._scene, "theme": getattr(self, "theme_name", "dark"), "font_percent": self._font_percent, "developer_notice_ack": self._developer_notice_ack, "update_notice_ack_version": self._update_notice_ack_version, "extra_roots": self._extra_roots}
             if self._window_geometry:
                 payload["window"] = dict(self._window_geometry)
             if self._detail_geometry:
@@ -2387,6 +2407,7 @@ class CursorAtlasApp:
         self._close_popup()
         self.theme_name = target
         self.theme = THEMES[target]
+        self._save_prefs()
         self.root.configure(bg=self.theme.bg)
         self.canvas.configure(bg=self.theme.bg)
         apply_titlebar(self.root, self.theme.dark)
@@ -5048,7 +5069,7 @@ class CursorAtlasApp:
         self._detail = DetailWindow(self.root, record, self.theme, self.width, self.height, self)
 
 
-def run_gui(initial_scan: str | None = None, theme_name: str = "dark", view_mode: str = "half", initial_action: str = "") -> int:
+def run_gui(initial_scan: str | None = None, theme_name: str | None = None, view_mode: str = "half", initial_action: str = "") -> int:
     from .instance import InstanceServer, acquire_switch_launch_mutex
 
     mutex = acquire_switch_launch_mutex() if initial_action == "switch-skin" else None
@@ -6017,7 +6038,7 @@ class DetailWindow:
             self._anim_job = None
 
 
-def run_gui(initial_scan: str | None = None, theme_name: str = "dark", view_mode: str = "half", initial_action: str = "") -> int:
+def run_gui(initial_scan: str | None = None, theme_name: str | None = None, view_mode: str = "half", initial_action: str = "") -> int:
     from .instance import InstanceServer, acquire_switch_launch_mutex
 
     mutex = acquire_switch_launch_mutex() if initial_action == "switch-skin" else None

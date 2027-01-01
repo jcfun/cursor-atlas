@@ -125,10 +125,11 @@ LOADING_HINTS: tuple[str, ...] = (
     "识别方案  ·  解析压缩包  ·  提取首帧  ·  归并档位",
     "正在识别方案与预览",
 )
-# 加载页左上角标志里光标箭头的归一化顶点（相对图标外框的比例坐标）。
-LOADING_LOGO_GLYPH: tuple[tuple[float, float], ...] = (
-    (0.2143, 0.2619), (0.6667, 0.6905), (0.4286, 0.6905), (0.5714, 0.9524),
-    (0.4286, 1.0), (0.3095, 0.7381), (0.1905, 0.8571),
+# 品牌图标与空详情占位共用的光标箭头：经典竖直左缘轮廓，按包围盒居中。
+# 坐标以箭头自身高度为 1 归一化（x 约为 ±0.312，y 为 ±0.5）。
+CURSOR_ARROW_GLYPH: tuple[tuple[float, float], ...] = (
+    (-0.3117, -0.5000), (-0.3117, 0.3543), (-0.0852, 0.1525), (0.0807, 0.5000),
+    (0.2108, 0.4439), (0.0493, 0.1054), (0.3114, 0.1054),
 )
 
 
@@ -282,6 +283,16 @@ def draw_nav_icon(
                 X(math.cos(angle) * 6.6), Y(math.sin(angle) * 6.6),
                 fill=color, width=tooth_w, capstyle=tk.ROUND, tags=tags,
             )
+
+
+def draw_cursor_mark(
+    canvas: tk.Canvas, cx: float, cy: float, box: float, fill: str,
+    *, height_ratio: float = 0.58, tags: tuple[str, ...] = (),
+) -> int:
+    """把居中指针箭头画进边长为 box 的容器中心，箭头高度为 box * height_ratio。"""
+    arrow_h = box * height_ratio
+    points = [coord for ux, uy in CURSOR_ARROW_GLYPH for coord in (cx + ux * arrow_h, cy + uy * arrow_h)]
+    return canvas.create_polygon(points, fill=fill, outline="", tags=tags)
 
 
 def hex_rgb(value: str) -> tuple[int, int, int]:
@@ -792,12 +803,10 @@ class AboutDialog:
         pad = 30.0
         y = 26.0
         box = 44.0
-        rounded(c, pad, y, pad + box, y + box, 13, fill=p.accent, outline="")
-        k = box / 44.0
-        c.create_polygon(
-            pad + 14 * k, y + 12 * k, pad + 33 * k, y + 30 * k, pad + 23 * k, y + 30 * k,
-            pad + 29 * k, y + 41 * k, pad + 23 * k, y + 43 * k, pad + 18 * k, y + 32 * k,
-            pad + 13 * k, y + 37 * k, fill=p.on_accent, outline="",
+        rounded(c, pad, y, pad + box, y + box, 13, fill=p.accent, outline="", tags=("about_logo",))
+        draw_cursor_mark(
+            c, pad + box / 2, y + box / 2, box, p.on_accent,
+            tags=("about_logo", "about_logo_arrow"),
         )
         tx = pad + box + 16
         avail = max(80.0, w - tx - pad)
@@ -901,12 +910,10 @@ class DeveloperNoticeDialog:
         pad = 44.0
         y = 40.0
         box = 56.0
-        rounded(c, pad, y, pad + box, y + box, 16, fill=p.accent, outline="")
-        k = box / 56.0
-        c.create_polygon(
-            pad + 15 * k, y + 16 * k, pad + 42 * k, y + 40 * k, pad + 28 * k, y + 40 * k,
-            pad + 36 * k, y + 54 * k, pad + 28 * k, y + 57 * k, pad + 21 * k, y + 44 * k,
-            pad + 14 * k, y + 50 * k, fill=p.logo_ink, outline="",
+        rounded(c, pad, y, pad + box, y + box, 16, fill=p.accent, outline="", tags=("statement_logo",))
+        draw_cursor_mark(
+            c, pad + box / 2, y + box / 2, box, p.logo_ink,
+            tags=("statement_logo", "statement_logo_arrow"),
         )
         tx = pad + box + 20
         avail = max(80.0, w - tx - pad)
@@ -3082,10 +3089,10 @@ class CursorAtlasApp:
         box_top = 30.0
         box_bottom = box_top + box
         rounded(c, left, box_top, left + box, box_bottom, max(12.0, box * 0.28), fill=p.accent, outline="", tags=("loading_logo",))
-        points: list[float] = []
-        for fx, fy in LOADING_LOGO_GLYPH:
-            points.extend((left + fx * box, box_top + fy * box))
-        c.create_polygon(*points, fill=p.logo_ink, outline="", tags=("loading_logo",))
+        draw_cursor_mark(
+            c, left + box / 2, box_top + box / 2, box, p.logo_ink,
+            tags=("loading_logo", "loading_logo_arrow"),
+        )
         brand_gap = max(14.0, round(box * 0.34))
         c.create_text(left + box + brand_gap, (box_top + box_bottom) / 2, text="光标图鉴", font=brand_font, fill=p.text, anchor="w", tags=("loading_brand",))
 
@@ -3311,15 +3318,10 @@ class CursorAtlasApp:
         box_x1 = 18.0
         box_y1 = title_center - box_size / 2
         box_x2, box_y2 = box_x1 + box_size, box_y1 + box_size
-        k = box_size / 36.0
-        def px(v: float) -> float:
-            return box_x1 + (v - 18) * k
-        def py(v: float) -> float:
-            return box_y1 + (v - 28) * k
-        rounded(c, box_x1, box_y1, box_x2, box_y2, 11 * k, fill=p.accent, outline="")
-        c.create_polygon(
-            px(27), py(37), px(43), py(52), px(34), py(52), px(39), py(62),
-            px(34), py(64), px(30), py(55), px(26), py(59), fill=p.logo_ink, outline="",
+        rounded(c, box_x1, box_y1, box_x2, box_y2, 11 * box_size / 36.0, fill=p.accent, outline="", tags=("brand_logo",))
+        draw_cursor_mark(
+            c, (box_x1 + box_x2) / 2, (box_y1 + box_y2) / 2, box_size, p.logo_ink,
+            tags=("brand_logo", "brand_logo_arrow"),
         )
         title_x = box_x2 + 12
         c.create_text(title_x, title_center, text="光标图鉴", font=title_font, fill=p.text, anchor="w")
@@ -4006,16 +4008,7 @@ class CursorAtlasApp:
         cy = y0 + (y1 - y0) * 0.38
         r = 46.0
         c.create_oval(cx - r, cy - r, cx + r, cy + r, fill=p.accent_dark, outline=p.accent_line, width=1, tags=("empty_ring",))
-        k = r / 46.0
-        # 经典指针轮廓：左边垂直、指针朝左上，按包围盒居中到圆心，避免视觉歪斜。
-        arrow = (
-            (-13.9, -22.3), (-13.9, 15.8), (-3.8, 6.8), (3.6, 22.3),
-            (9.4, 19.8), (2.2, 4.7), (13.9, 4.7),
-        )
-        c.create_polygon(
-            [coord for ux, uy in arrow for coord in (cx + ux * k, cy + uy * k)],
-            fill=p.accent, outline="", tags=("empty_arrow",),
-        )
+        draw_cursor_mark(c, cx, cy, 2 * r, p.accent, height_ratio=44.6 / 92.0, tags=("empty_arrow",))
         title_font = ui_font(15, "bold")
         desc_font = ui_font(10)
         title_ls = font_metrics(title_font).metrics("linespace")

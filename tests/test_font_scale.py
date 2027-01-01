@@ -151,6 +151,46 @@ class FontLayoutTest(unittest.TestCase):
         finally:
             ui.set_font_scale(1.0)
 
+    def test_brand_logo_arrow_is_centered_in_box(self) -> None:
+        import tkinter as tk
+
+        class _Report:
+            cards: list = []
+            notices: list = []
+
+            def all_records(self) -> list:
+                return []
+
+        try:
+            for percent in (90, 100, 150, 250):
+                ui.set_font_scale(percent / 100.0)
+                app = self._app()
+                canvas = tk.Canvas(self.root, width=1400, height=900)
+                app.root = self.root
+                app.canvas = canvas
+                app.theme = ui.THEMES["dark"]
+                app._favorites = set()
+                app._recent = []
+                app._photos = []
+                app._draw_sidebar(_Report())
+                box = canvas.bbox("brand_logo")
+                arrow = canvas.bbox("brand_logo_arrow")
+                self.assertIsNotNone(box)
+                self.assertIsNotNone(arrow)
+                assert box is not None and arrow is not None
+                box_cx, box_cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+                arrow_cx, arrow_cy = (arrow[0] + arrow[2]) / 2, (arrow[1] + arrow[3]) / 2
+                self.assertAlmostEqual(arrow_cx, box_cx, delta=1.5, msg=f"{percent}% 品牌箭头水平偏心")
+                self.assertAlmostEqual(arrow_cy, box_cy, delta=1.5, msg=f"{percent}% 品牌箭头垂直偏心")
+                side = box[3] - box[1]
+                self.assertGreaterEqual(arrow[1] - box[1], side * 0.15)
+                self.assertGreaterEqual(box[3] - arrow[3], side * 0.15)
+                self.assertGreaterEqual(arrow[0] - box[0], side * 0.22)
+                self.assertGreaterEqual(box[2] - arrow[2], side * 0.22)
+                canvas.destroy()
+        finally:
+            ui.set_font_scale(1.0)
+
     def test_empty_drawer_placeholder_arrow_is_centered(self) -> None:
         import tkinter as tk
 
@@ -369,6 +409,28 @@ class LoadingScreenLayoutTest(unittest.TestCase):
                     self.assertEqual(len(app._loading_dots), 3)
                     self.assertIsNotNone(app._loading_arc_id)
                     app._stop_loading_animation()
+        finally:
+            ui.set_font_scale(1.0)
+
+    def test_loading_logo_arrow_is_centered_in_box(self) -> None:
+        try:
+            for percent in (90, 100, 150, 250):
+                ui.set_font_scale(percent / 100.0)
+                app = self._app(1180, 700)
+                app._draw_loading()
+                c = app.canvas
+                box = self._bbox(c, "loading_logo")
+                arrow = self._bbox(c, "loading_logo_arrow")
+                box_cx, box_cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+                arrow_cx, arrow_cy = (arrow[0] + arrow[2]) / 2, (arrow[1] + arrow[3]) / 2
+                self.assertAlmostEqual(arrow_cx, box_cx, delta=1.5, msg=f"{percent}% 加载页箭头水平偏心")
+                self.assertAlmostEqual(arrow_cy, box_cy, delta=1.5, msg=f"{percent}% 加载页箭头垂直偏心")
+                side = box[3] - box[1]
+                self.assertGreaterEqual(arrow[1] - box[1], side * 0.15)
+                self.assertGreaterEqual(box[3] - arrow[3], side * 0.15)
+                self.assertGreaterEqual(arrow[0] - box[0], side * 0.22)
+                self.assertGreaterEqual(box[2] - arrow[2], side * 0.22)
+                app._stop_loading_animation()
         finally:
             ui.set_font_scale(1.0)
 

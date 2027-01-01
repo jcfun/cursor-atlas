@@ -118,7 +118,7 @@ _LEGACY_FONT_PRESETS: dict[str, int] = {
     "huge": 130,
 }
 _FONT_SCALE = 1.0
-_NAV_ICONS: tuple[str, ...] = ("▦", "◷", "◉", "★", "＋", "⚙")
+_NAV_ICONS: tuple[str, ...] = ("all", "recent", "authors", "favorites", "import", "settings")
 # 加载页副标题：空间不足时逐级换成更短的文案，避免被窗口裁掉。
 LOADING_HINTS: tuple[str, ...] = (
     "识别当前方案  ·  解析 ZIP 声明  ·  提取默认首帧  ·  归并大中小档位",
@@ -210,6 +210,78 @@ def pill(
     rounded(canvas, x, y, x + width, y + height, height / 2.0, fill=bg, outline="", tags=tags)
     canvas.create_text(x + width / 2.0, y + height / 2.0, text=text, font=font, fill=fg, anchor="center", tags=tags)
     return width, height
+
+
+def nav_icon_size() -> float:
+    """侧栏导航图标的逻辑边长，随字号档位等比缩放。"""
+    return max(16.0, 18.0 * _FONT_SCALE)
+
+
+def draw_nav_icon(
+    canvas: tk.Canvas, key: str, cx: float, cy: float, size: float, color: str,
+    *, tags: tuple[str, ...] = (),
+) -> None:
+    """在 (cx, cy) 居中绘制侧栏矢量图标，统一 18 单位网格与线宽。"""
+    k = size / 18.0
+    stroke = max(1.6, size * 0.105)
+
+    def X(u: float) -> float:
+        return cx + u * k
+
+    def Y(v: float) -> float:
+        return cy + v * k
+
+    def dot(r: float) -> None:
+        canvas.create_oval(X(-r), Y(-r), X(r), Y(r), fill=color, outline="", tags=tags)
+
+    def ring(r: float, width: float = 0.0) -> None:
+        canvas.create_oval(
+            X(-r), Y(-r), X(r), Y(r), fill="", outline=color,
+            width=width or stroke, tags=tags,
+        )
+
+    if key == "all":
+        gap = 2.0
+        span = 7.8
+        cell = (span * 2 - gap) / 2
+        for top in (-span, gap / 2):
+            for left in (-span, gap / 2):
+                rounded(
+                    canvas, X(left), Y(top), X(left + cell), Y(top + cell), 1.7 * k,
+                    fill=color, outline="", tags=tags,
+                )
+    elif key == "recent":
+        ring(7.9)
+        canvas.create_line(
+            X(0), Y(-4.6), X(0), Y(0.4), X(3.8), Y(2.5), fill=color, width=stroke,
+            capstyle=tk.ROUND, joinstyle=tk.ROUND, tags=tags,
+        )
+    elif key == "authors":
+        ring(7.9)
+        dot(2.7)
+    elif key == "favorites":
+        points: list[float] = []
+        for index in range(10):
+            angle = -math.pi / 2 + index * math.pi / 5
+            radius = 8.6 if index % 2 == 0 else 3.85
+            points.extend((X(math.cos(angle) * radius), Y(math.sin(angle) * radius + 0.75)))
+        canvas.create_polygon(points, fill=color, outline="", tags=tags)
+    elif key == "import":
+        width = stroke * 1.15
+        arm = 6.2
+        canvas.create_line(X(-arm), Y(0), X(arm), Y(0), fill=color, width=width, capstyle=tk.ROUND, tags=tags)
+        canvas.create_line(X(0), Y(-arm), X(0), Y(arm), fill=color, width=width, capstyle=tk.ROUND, tags=tags)
+    else:  # settings
+        ring(5.1)
+        ring(1.9, max(1.4, stroke * 0.85))
+        tooth_w = max(1.5, stroke * 1.05)
+        for index in range(8):
+            angle = index * math.pi / 4 + math.pi / 8
+            canvas.create_line(
+                X(math.cos(angle) * 5.1), Y(math.sin(angle) * 5.1),
+                X(math.cos(angle) * 6.6), Y(math.sin(angle) * 6.6),
+                fill=color, width=tooth_w, capstyle=tk.ROUND, tags=tags,
+            )
 
 
 def hex_rgb(value: str) -> tuple[int, int, int]:
@@ -1501,11 +1573,7 @@ class CursorAtlasApp:
         return max(36.0, min(56.0, 36.0 * (1 + 0.35 * (_FONT_SCALE - 1))))
 
     def _nav_label_x(self) -> float:
-        try:
-            icon_w = max(text_width(g, ui_font(13, "bold")) for g in _NAV_ICONS)
-        except tk.TclError:
-            icon_w = 16.0
-        return 30 + max(26.0, icon_w + 10)
+        return 30 + max(26.0, nav_icon_size() + 10)
 
     @property
     def drawer_w(self) -> int:
@@ -3260,15 +3328,16 @@ class CursorAtlasApp:
         fav_count = sum(1 for card in report.cards if card.family_key in self._favorites)
         authors = {card.author for card in report.cards if card.author}
         nav_items = [
-            ("all", "▦", "全部皮肤", len(report.cards)),
-            ("recent", "◷", "最近使用", min(len(self._recent), 5)),
-            ("authors", "◉", "主播 / 作者", len(authors)),
-            ("favorites", "★", "收藏", fav_count),
-            ("import", "＋", "导入皮肤", None),
-            ("settings", "⚙", "设置", None),
+            ("all", "全部皮肤", len(report.cards)),
+            ("recent", "最近使用", min(len(self._recent), 5)),
+            ("authors", "主播 / 作者", len(authors)),
+            ("favorites", "收藏", fav_count),
+            ("import", "导入皮肤", None),
+            ("settings", "设置", None),
         ]
         nav_font = ui_font(12, "bold")
-        icon_font = ui_font(13, "bold")
+        icon_size = nav_icon_size()
+        icon_cx = 30 + icon_size / 2
         count_font = ui_font(10, "bold")
         nav_ls = font_metrics(nav_font).metrics("linespace")
         row_inner = max(42, nav_ls + 12)
@@ -3277,7 +3346,7 @@ class CursorAtlasApp:
         count_w = text_width("9999", count_font)
         label_max = max(30, int(w - 23 - count_w - 12 - label_x))
         y = max(106, int(sub_center + sub_ls / 2 + 18))
-        for key, icon, label, count in nav_items:
+        for key, label, count in nav_items:
             tag = f"nav_{key}"
             active = self._nav == key
             mid = y + row_inner / 2
@@ -3285,8 +3354,9 @@ class CursorAtlasApp:
             if active:
                 bar = max(9.0, min(row_inner * 0.3, 16.0))
                 rounded(c, 12, mid - bar, 15, mid + bar, 1.5, fill=p.accent, outline="", tags=(tag,))
-            c.create_text(30, mid, text=icon, font=icon_font, fill=p.accent if active else p.dim, anchor="w", tags=(tag,))
-            c.create_text(label_x, mid, text=clip_text(label, nav_font, label_max), font=ui_font(12, "bold" if active else "normal"), fill=p.accent if active else p.dim, anchor="w", tags=(tag,))
+            icon_color = p.accent if active else p.dim
+            draw_nav_icon(c, key, icon_cx, mid, icon_size, icon_color, tags=(tag, f"nav_icon_{key}"))
+            c.create_text(label_x, mid, text=clip_text(label, nav_font, label_max), font=ui_font(12, "bold" if active else "normal"), fill=icon_color, anchor="w", tags=(tag, f"nav_label_{key}"))
             if count is not None:
                 c.create_text(w - 23, mid, text=str(count), font=count_font, fill=p.accent if active else p.faint, anchor="e", tags=(tag,))
             c.tag_bind(tag, "<Button-1>", lambda _e, k=key: self._set_nav(k))
@@ -3935,12 +4005,16 @@ class CursorAtlasApp:
         cx = x0 + self.drawer_w / 2
         cy = y0 + (y1 - y0) * 0.38
         r = 46.0
-        c.create_oval(cx - r, cy - r, cx + r, cy + r, fill=p.accent_dark, outline=p.accent_line, width=1)
+        c.create_oval(cx - r, cy - r, cx + r, cy + r, fill=p.accent_dark, outline=p.accent_line, width=1, tags=("empty_ring",))
         k = r / 46.0
+        # 经典指针轮廓：左边垂直、指针朝左上，按包围盒居中到圆心，避免视觉歪斜。
+        arrow = (
+            (-13.9, -22.3), (-13.9, 15.8), (-3.8, 6.8), (3.6, 22.3),
+            (9.4, 19.8), (2.2, 4.7), (13.9, 4.7),
+        )
         c.create_polygon(
-            cx - 15 * k, cy - 23 * k, cx + 20 * k, cy + 4 * k, cx + 1 * k, cy + 8 * k,
-            cx + 11 * k, cy + 24 * k, cx + 2 * k, cy + 28 * k, cx - 8 * k, cy + 11 * k, cx - 17 * k, cy + 20 * k,
-            fill=p.accent, outline="",
+            [coord for ux, uy in arrow for coord in (cx + ux * k, cy + uy * k)],
+            fill=p.accent, outline="", tags=("empty_arrow",),
         )
         title_font = ui_font(15, "bold")
         desc_font = ui_font(10)
@@ -3950,8 +4024,8 @@ class CursorAtlasApp:
         title = clip_text("选择一张皮肤查看详情", title_font, max_w)
         desc = clip_text("单击卡片在这里预览，双击直接打开 17 个状态", desc_font, max_w)
         title_cy = cy + r + 20 + title_ls / 2
-        c.create_text(cx, title_cy, text=title, font=title_font, fill=p.text, anchor="center")
-        c.create_text(cx, title_cy + title_ls / 2 + 10 + desc_ls / 2, text=desc, font=desc_font, fill=p.dim, anchor="center")
+        c.create_text(cx, title_cy, text=title, font=title_font, fill=p.text, anchor="center", tags=("empty_title",))
+        c.create_text(cx, title_cy + title_ls / 2 + 10 + desc_ls / 2, text=desc, font=desc_font, fill=p.dim, anchor="center", tags=("empty_desc",))
 
     def _draw_drawer_detail(self, card: SkinCard, record: SchemeRecord, x0: int, base: float, y1: int) -> float:
         c, p = self.canvas, self.theme

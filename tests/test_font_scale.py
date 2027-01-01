@@ -94,12 +94,92 @@ class FontLayoutTest(unittest.TestCase):
 
     def test_sidebar_label_clears_icon_column(self) -> None:
         try:
-            ui.set_font_scale(2.5)
-            app = self._app()
-            icon_w = max(ui.text_width(g, ui.ui_font(13, "bold")) for g in ui._NAV_ICONS)
-            label_x = app._nav_label_x()
-            self.assertGreaterEqual(label_x, 30 + icon_w + 8)
-            self.assertGreater(app.sidebar_w, label_x)
+            for percent in (90, 100, 150, 250):
+                ui.set_font_scale(percent / 100.0)
+                app = self._app()
+                label_x = app._nav_label_x()
+                self.assertGreaterEqual(label_x, 30 + ui.nav_icon_size() + 8)
+                self.assertGreater(app.sidebar_w, label_x)
+        finally:
+            ui.set_font_scale(1.0)
+
+    def test_sidebar_icons_share_size_and_align_with_labels(self) -> None:
+        import tkinter as tk
+
+        class _Report:
+            cards: list = []
+            notices: list = []
+
+            def all_records(self) -> list:
+                return []
+
+        try:
+            for percent in (90, 100, 150, 250):
+                ui.set_font_scale(percent / 100.0)
+                app = self._app()
+                canvas = tk.Canvas(self.root, width=1400, height=900)
+                app.root = self.root
+                app.canvas = canvas
+                app.theme = ui.THEMES["dark"]
+                app._favorites = set()
+                app._recent = []
+                app._photos = []
+                app._draw_sidebar(_Report())
+                icon = ui.nav_icon_size()
+                expected_cx = 30 + icon / 2
+                widths: list[int] = []
+                heights: list[int] = []
+                for key in ui._NAV_ICONS:
+                    icon_box = canvas.bbox(f"nav_icon_{key}")
+                    label_box = canvas.bbox(f"nav_label_{key}")
+                    self.assertIsNotNone(icon_box, key)
+                    self.assertIsNotNone(label_box, key)
+                    assert icon_box is not None and label_box is not None
+                    width, height = icon_box[2] - icon_box[0], icon_box[3] - icon_box[1]
+                    widths.append(width)
+                    heights.append(height)
+                    icon_cx = (icon_box[0] + icon_box[2]) / 2
+                    icon_cy = (icon_box[1] + icon_box[3]) / 2
+                    label_cy = (label_box[1] + label_box[3]) / 2
+                    self.assertAlmostEqual(icon_cx, expected_cx, delta=1.0, msg=f"{key} @ {percent}%")
+                    self.assertLessEqual(abs(icon_cy - label_cy), 1.5, f"{key} @ {percent}% 未与文字垂直居中")
+                    self.assertGreaterEqual(label_box[0] - icon_box[2], 6, f"{key} @ {percent}% 图标与文字间距过小")
+                tolerance = max(3, round(icon * 0.12))
+                self.assertLessEqual(max(widths) - min(widths), tolerance, f"{percent}% 图标宽度不一致: {widths}")
+                self.assertLessEqual(max(heights) - min(heights), tolerance, f"{percent}% 图标高度不一致: {heights}")
+                canvas.destroy()
+        finally:
+            ui.set_font_scale(1.0)
+
+    def test_empty_drawer_placeholder_arrow_is_centered(self) -> None:
+        import tkinter as tk
+
+        try:
+            for percent in (90, 100, 150, 250):
+                ui.set_font_scale(percent / 100.0)
+                app = self._app()
+                app._nav = "all"
+                canvas = tk.Canvas(self.root, width=1400, height=900)
+                app.canvas = canvas
+                app.theme = ui.THEMES["dark"]
+                app._draw_empty_drawer(900, 80, 820)
+                ring = canvas.bbox("empty_ring")
+                arrow = canvas.bbox("empty_arrow")
+                title = canvas.bbox("empty_title")
+                self.assertIsNotNone(ring)
+                self.assertIsNotNone(arrow)
+                self.assertIsNotNone(title)
+                assert ring is not None and arrow is not None and title is not None
+                ring_cx, ring_cy = (ring[0] + ring[2]) / 2, (ring[1] + ring[3]) / 2
+                arrow_cx, arrow_cy = (arrow[0] + arrow[2]) / 2, (arrow[1] + arrow[3]) / 2
+                self.assertAlmostEqual(arrow_cx, ring_cx, delta=1.0, msg=f"{percent}% 箭头水平偏心")
+                self.assertAlmostEqual(arrow_cy, ring_cy, delta=1.0, msg=f"{percent}% 箭头垂直偏心")
+                self.assertGreaterEqual(arrow[0] - ring[0], 16)
+                self.assertGreaterEqual(ring[2] - arrow[2], 16)
+                self.assertGreaterEqual(arrow[1] - ring[1], 14)
+                self.assertGreaterEqual(ring[3] - arrow[3], 14)
+                self.assertGreaterEqual(title[1], ring[3], f"{percent}% 标题与占位图标重叠")
+                canvas.destroy()
         finally:
             ui.set_font_scale(1.0)
 

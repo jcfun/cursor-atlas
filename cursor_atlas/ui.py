@@ -46,6 +46,7 @@ from .models import (
     CursorFormatError,
     ROLE_GROUPS,
     ROLE_LABELS_ZH,
+    ROLE_ORDER,
     SchemeRecord,
     SkinCard,
     SourceReadError,
@@ -342,6 +343,7 @@ def draw_member_selector(
     canvas: tk.Canvas, palette: Palette, card: SkinCard, current: SchemeRecord,
     x: float, y: float, w: float, on_choose: Any,
     *, prefix: str = "member", heading: str = "", tags: tuple[str, ...] = (),
+    on_hover: Any = None, on_leave: Any = None,
 ) -> float:
     """绘制「版本 / 档位」切换标签，返回绘制后的底部 y；没有可切换项时原样返回 y。"""
     members = list(card.members)
@@ -423,12 +425,202 @@ def draw_member_selector(
             )
             if not selected:
                 c.tag_bind(tag, "<Button-1>", lambda _e, cu=card.uid, ru=target.uid: on_choose(cu, ru))
-                c.tag_bind(tag, "<Enter>", lambda _e, s=shape: (c.itemconfigure(s, outline=p.accent_line), c.configure(cursor="hand2")))
-                c.tag_bind(tag, "<Leave>", lambda _e, s=shape, o=outline: (c.itemconfigure(s, outline=o), c.configure(cursor="")))
+
+            def chip_enter(event: Any, shape_id: int = shape, selected_flag: bool = selected, base_outline: str = outline, member: SchemeRecord = target) -> None:
+                if not selected_flag:
+                    c.itemconfigure(shape_id, outline=p.accent_line)
+                    c.configure(cursor="hand2")
+                if on_hover is not None:
+                    on_hover(member, event)
+
+            def chip_leave(_event: Any, shape_id: int = shape, selected_flag: bool = selected, base_outline: str = outline) -> None:
+                if not selected_flag:
+                    c.itemconfigure(shape_id, outline=base_outline)
+                    c.configure(cursor="")
+                if on_leave is not None:
+                    on_leave()
+
+            c.tag_bind(tag, "<Enter>", chip_enter)
+            c.tag_bind(tag, "<Leave>", chip_leave)
             chip_x += cw + 7.0
             first_on_row = False
         y = chip_y + chip_h + 6.0
     return y - 6.0
+
+
+def wrap_text_lines(text: str, font: tuple[str, int, str], max_width: int) -> list[str]:
+    """按像素宽度逐字折行，兼容中文与长路径。"""
+    if max_width <= 0 or not text:
+        return [text]
+    if text_width(text, font) <= max_width:
+        return [text]
+    lines: list[str] = []
+    current = ""
+    for chunk in text.splitlines() or [text]:
+        current = ""
+        for char in chunk:
+            if current and text_width(current + char, font) > max_width:
+                lines.append(current)
+                current = char
+            else:
+                current += char
+        if current:
+            lines.append(current)
+    return lines or [text]
+
+
+def member_info_text(record: SchemeRecord) -> tuple[str, list[str]]:
+    """悬浮介绍：返回标题与「版本 / 档位 / 方案 / 尺寸 / 帧数 / 角色 / 状态」全部信息。"""
+    title_parts: list[str] = []
+    if record.ratio:
+        hint = TIER_HINTS.get(record.ratio, "")
+        title_parts.append(f"{record.ratio} 档" + (f" · {hint}" if hint else ""))
+    if record.edition:
+        title_parts.append(edition_label(record.edition))
+    title = "  ·  ".join(title_parts) or record.scheme_name
+    lines: list[str] = [f"方案：{record.scheme_name}"]
+    if record.edition:
+        lines.append(f"版本：{edition_label(record.edition)}")
+    if record.ratio:
+        hint = TIER_HINTS.get(record.ratio, "")
+        lines.append(f"档位：{record.ratio} 档" + (f"（{hint}）" if hint else ""))
+    if record.variant_label:
+        lines.append(f"来源包：{record.variant_label}")
+    cover = record.cover
+    if cover is not None:
+        sizes = cover.embedded_sizes
+        if sizes:
+            rng = f"{sizes[0]}–{sizes[-1]} px" if len(sizes) > 1 else f"{sizes[-1]} px"
+        elif cover.embedded_width:
+            rng = f"{cover.embedded_width} px"
+        else:
+            rng = "未知"
+        lines.append(f"内嵌尺寸：{rng}")
+        lines.append("帧数：" + (f"{cover.frame_count} 帧 · 动态" if cover.animated else "单帧 · 静态"))
+    else:
+        lines.append("预览：暂不可用")
+    missing = len(record.primary.missing_roles)
+    detail = f"{record.primary.roles_found}/{len(ROLE_ORDER)} 个角色"
+    if missing:
+        detail += f"（缺少 {missing} 个）"
+    lines.append(f"角色：{detail}")
+    source = record.primary.source.describe()
+    if source:
+        lines.append(f"来源：{source}")
+    lines.append("状态：" + ("当前正在使用" if record.is_active else "点击切换到该方案"))
+    return title, lines
+
+
+class MemberTooltip:
+    """版本 / 档位悬浮介绍浮窗（无边框 Toplevel，跟随鼠标但不抢焦点）。"""
+
+    def __init__(self, parent: tk.Misc) -> None:
+        self.parent = parent
+        self.window: tk.Toplevel | None = None
+        self.canvas: tk.Canvas | None = None
+        self._hide_job: str | None = None
+
+    def _ensure_window(self) -> tuple[tk.Toplevel, tk.Canvas] | None:
+        try:
+            if self.window is not None and self.window.winfo_exists():
+                assert self.canvas is not None
+                return self.window, self.canvas
+        except (tk.TclError, AssertionError):
+            self.window = None
+            self.canvas = None
+        try:
+            window = tk.Toplevel(self.parent)
+            window.withdraw()
+            window.overrideredirect(True)
+            window.attributes("-topmost", True)
+            canvas = tk.Canvas(window, highlightthickness=0, bd=0)
+            canvas.pack(fill="both", expand=True)
+            self.window = window
+            self.canvas = canvas
+            return window, canvas
+        except tk.TclError:
+            self.window = None
+            self.canvas = None
+            return None
+
+    def _cancel_hide_job(self) -> None:
+        if self._hide_job is not None:
+            try:
+                self.parent.after_cancel(self._hide_job)
+            except (tk.TclError, ValueError):
+                pass
+            self._hide_job = None
+
+    def hide(self) -> None:
+        self._cancel_hide_job()
+        if self.window is not None:
+            try:
+                self.window.withdraw()
+            except tk.TclError:
+                pass
+
+    def schedule_hide(self, delay: int = 70) -> None:
+        """鼠标在标签与文字之间移动时延迟收起，避免闪烁。"""
+        if self.window is None:
+            return
+        self._cancel_hide_job()
+        try:
+            self._hide_job = self.parent.after(delay, self.hide)
+        except tk.TclError:
+            self._hide_job = None
+
+    def show(self, record: SchemeRecord, x_root: int, y_root: int, palette: Palette) -> None:
+        ensured = self._ensure_window()
+        if ensured is None:
+            return
+        self._cancel_hide_job()
+        window, canvas = ensured
+        title, lines = member_info_text(record)
+        title_font = ui_font(11, "bold")
+        body_font = ui_font(10)
+        pad = 14
+        max_text_w = max(220, int(round(400 * max(1.0, _FONT_SCALE))))
+        title_lines = wrap_text_lines(title, title_font, max_text_w)
+        body_lines: list[str] = []
+        for line in lines:
+            body_lines.extend(wrap_text_lines(line, body_font, max_text_w))
+        title_ls = font_metrics(title_font).metrics("linespace")
+        body_ls = font_metrics(body_font).metrics("linespace")
+        line_gap = 5
+        gap = 8
+        content_w = max(
+            [text_width(item, title_font) for item in title_lines]
+            + [text_width(item, body_font) for item in body_lines]
+            + [170]
+        )
+        width = min(max_text_w, content_w) + pad * 2
+        height = pad * 2 + len(title_lines) * title_ls + gap + len(body_lines) * (body_ls + line_gap) - line_gap
+        try:
+            canvas.configure(width=width, height=height, bg=palette.bg)
+            canvas.delete("all")
+            rounded(canvas, 1, 1, width - 1, height - 1, 12, fill=palette.float, outline=palette.border_strong, width=1)
+            y = float(pad)
+            for item in title_lines:
+                canvas.create_text(pad, y, text=item, font=title_font, fill=palette.accent_text, anchor="nw")
+                y += title_ls
+            y += gap
+            for item in body_lines:
+                canvas.create_text(pad, y, text=item, font=body_font, fill=palette.text, anchor="nw")
+                y += body_ls + line_gap
+            sx, sy, sw, sh = virtual_screen(self.parent)
+            x = int(x_root) + 16
+            y_pos = int(y_root) + 20
+            if x + width > sx + sw - 8:
+                x = int(x_root) - int(width) - 14
+            if y_pos + height > sy + sh - 8:
+                y_pos = int(y_root) - int(height) - 14
+            x = max(int(sx) + 4, x)
+            y_pos = max(int(sy) + 4, y_pos)
+            window.geometry(f"{int(width)}x{int(height)}+{x}+{y_pos}")
+            window.deiconify()
+            window.lift()
+        except tk.TclError:
+            self.hide()
 
 
 def hex_rgb(value: str) -> tuple[int, int, int]:
@@ -1432,12 +1624,19 @@ class CursorAtlasApp:
         self._grid_viewport_h = 0
         self._grid_cols = 2
         self._scroll_thumb_id: int | None = None
+        self._grid_track_id: int | None = None
+        self._scroll_dragging = False
+        self._scroll_drag_offset = 0.0
         self._topbar_height = self.TOPBAR_H
         self._drawer_scroll = 0
         self._drawer_max_scroll = 0
         self._drawer_content_h = 0
         self._drawer_viewport_h = 0
         self._drawer_thumb_id: int | None = None
+        self._drawer_track_id: int | None = None
+        self._drawer_dragging = False
+        self._drawer_drag_offset = 0.0
+        self._tooltip: MemberTooltip | None = None
         self._applying = False
         self._apply_target = ""
         self._last_apply: ApplyResult | None = None
@@ -1509,6 +1708,7 @@ class CursorAtlasApp:
         self.height = max(700, self.root.winfo_height())
         self.canvas = tk.Canvas(self.root, bg=self.theme.bg, highlightthickness=0)
         self.canvas.pack(fill="both", expand=True)
+        self._tooltip = MemberTooltip(self.root)
         self.search_entry = tk.Entry(self.root, relief="flat", bd=0, highlightthickness=0, font=ui_font(11), bg=self.theme.panel, fg=self.theme.faint, insertbackground=self.theme.text, selectbackground=self.theme.accent, selectforeground=self.theme.on_accent)
         self.search_entry.insert(0, self._hint_text)
         self.search_entry.bind("<FocusIn>", self._search_focus_in)
@@ -1519,6 +1719,8 @@ class CursorAtlasApp:
         self.canvas.bind("<MouseWheel>", self._on_wheel, add="+")
         self.canvas.bind("<Motion>", self._on_canvas_motion, add="+")
         self.canvas.bind("<Leave>", self._on_canvas_leave, add="+")
+        self.canvas.bind("<B1-Motion>", self._on_canvas_drag, add="+")
+        self.canvas.bind("<ButtonRelease-1>", self._on_canvas_release, add="+")
         self.root.bind("<Configure>", self._on_configure, add="+")
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         for sequence, handler in (
@@ -1816,20 +2018,16 @@ class CursorAtlasApp:
     def _on_wheel(self, event: Any) -> None:
         if self.report is None:
             return
-        notches = int(event.delta / 120)
-        delta = notches * 92 if notches else (36 if event.delta < 0 else -36)
         if event.x >= self.drawer_x and self.topbar_h <= event.y < self.viewport_bottom:
             if self._drawer_max_scroll <= 0:
                 return
-            new = max(0, min(self._drawer_max_scroll, self._drawer_scroll - delta))
-            diff = new - self._drawer_scroll
-            if diff:
-                self.canvas.move("drawer", 0, -diff)
-                self._drawer_scroll = new
-                self._position_drawer_scrollbar()
+            self._hide_member_tooltip()
+            self._set_drawer_scroll(self._drawer_scroll - self._wheel_delta(event.delta))
             return
         if not (self.main_x <= event.x < self.drawer_x and 0 <= event.y < self.viewport_bottom):
             return
+        if self._grid_max_scroll > 0:
+            self._hide_member_tooltip()
         self._scroll_grid_by(event.delta)
 
     def _on_search_wheel(self, event: Any) -> str:
@@ -1839,12 +2037,13 @@ class CursorAtlasApp:
             self._scroll_grid_by(event.delta)
         return "break"
 
-    def _scroll_grid_by(self, wheel_delta: int) -> None:
-        if self._grid_max_scroll <= 0:
-            return
+    @staticmethod
+    def _wheel_delta(wheel_delta: int, step: int = 92) -> int:
         notches = int(wheel_delta / 120)
-        delta = notches * 92 if notches else (36 if wheel_delta < 0 else -36)
-        new = max(0, min(self._grid_max_scroll, self._grid_scroll - delta))
+        return notches * step if notches else (36 if wheel_delta < 0 else -36)
+
+    def _set_grid_scroll(self, new_scroll: float) -> None:
+        new = max(0, min(self._grid_max_scroll, int(round(new_scroll))))
         diff = new - self._grid_scroll
         if diff:
             self.canvas.move("grid", 0, -diff)
@@ -1852,6 +2051,12 @@ class CursorAtlasApp:
             self._grid_scroll = new
             self._position_scrollbar()
             self._sync_search_entry_visibility()
+            self._update_back_top_buttons()
+
+    def _scroll_grid_by(self, wheel_delta: int) -> None:
+        if self._grid_max_scroll <= 0:
+            return
+        self._set_grid_scroll(self._grid_scroll - self._wheel_delta(wheel_delta))
 
     def _sync_search_entry_visibility(self) -> None:
         if self._search_window_id is None:
@@ -1862,54 +2067,291 @@ class CursorAtlasApp:
         except tk.TclError:
             pass
 
+    def _grid_scroll_thumb_h(self) -> float:
+        available = self._grid_viewport_h
+        if available <= 0:
+            return 1.0
+        content = max(self._grid_content_h, available)
+        return max(24.0, min(available, available * available / content))
+
+    def _position_scrollbar(self) -> None:
+        if self._scroll_thumb_id is None or self._grid_max_scroll <= 0:
+            return
+        available = self._grid_viewport_h
+        thumb_h = self._grid_scroll_thumb_h()
+        travel = max(1.0, available - thumb_h)
+        y = self.grid_top + int((self._grid_scroll / self._grid_max_scroll) * travel)
+        x = self.drawer_x - 9
+        try:
+            self.canvas.coords(self._scroll_thumb_id, x, y, x + 6, y + thumb_h)
+        except tk.TclError:
+            pass
+
+    def _grid_scrollbar_press(self, event: Any) -> None:
+        if self._scroll_thumb_id is None or self._grid_max_scroll <= 0:
+            return
+        bbox = self.canvas.bbox(self._scroll_thumb_id)
+        if bbox is None:
+            return
+        self._hide_member_tooltip()
+        thumb_top, thumb_bottom = float(bbox[1]), float(bbox[3])
+        if thumb_top <= event.y <= thumb_bottom:
+            self._scroll_drag_offset = event.y - thumb_top
+        else:
+            self._scroll_drag_offset = (thumb_bottom - thumb_top) / 2.0
+        self._scroll_dragging = True
+        try:
+            self.canvas.itemconfigure(self._scroll_thumb_id, fill=self.theme.accent)
+            self.canvas.configure(cursor="sb_v_double_arrow")
+            self._canvas_cursor = "sb_v_double_arrow"
+        except tk.TclError:
+            pass
+        self._grid_scrollbar_motion(event)
+
+    def _grid_scrollbar_motion(self, event: Any) -> None:
+        if not self._scroll_dragging or self._scroll_thumb_id is None or self._grid_max_scroll <= 0:
+            return
+        available = self._grid_viewport_h
+        thumb_h = self._grid_scroll_thumb_h()
+        travel = max(1.0, available - thumb_h)
+        top = max(0.0, min(travel, float(event.y) - self._scroll_drag_offset - self.grid_top))
+        self._set_grid_scroll(top / travel * self._grid_max_scroll)
+
+    def _grid_scrollbar_release(self, _event: Any = None) -> None:
+        self._scroll_dragging = False
+        if self._scroll_thumb_id is not None:
+            try:
+                self.canvas.itemconfigure(self._scroll_thumb_id, fill=self.theme.border_strong)
+            except tk.TclError:
+                pass
+        self._canvas_cursor = ""
+        try:
+            self.canvas.configure(cursor="")
+        except tk.TclError:
+            pass
+
+    def _grid_scrollbar_enter(self, _event: Any = None) -> None:
+        if self._scroll_dragging or self._scroll_thumb_id is None:
+            return
+        try:
+            self.canvas.itemconfigure(self._scroll_thumb_id, fill=self.theme.dim)
+        except tk.TclError:
+            pass
+
+    def _grid_scrollbar_leave(self, _event: Any = None) -> None:
+        if self._scroll_dragging or self._scroll_thumb_id is None:
+            return
+        try:
+            self.canvas.itemconfigure(self._scroll_thumb_id, fill=self.theme.border_strong)
+        except tk.TclError:
+            pass
+
+    def _drawer_scroll_thumb_h(self) -> float:
+        available = self._drawer_viewport_h
+        if available <= 0:
+            return 1.0
+        content_h = max(self._drawer_content_h, available)
+        return max(28.0, min(available, available * available / content_h))
+
     def _position_drawer_scrollbar(self) -> None:
         if self._drawer_thumb_id is None or self._drawer_max_scroll <= 0:
             return
         available = self._drawer_viewport_h
-        content_h = max(self._drawer_content_h, available)
-        thumb_h = max(36, int(available * available / content_h))
-        travel = max(1, available - thumb_h)
+        thumb_h = self._drawer_scroll_thumb_h()
+        travel = max(1.0, available - thumb_h)
         y = self.topbar_h + int((self._drawer_scroll / self._drawer_max_scroll) * travel)
         x = self.drawer_x + 5
         try:
-            self.canvas.coords(self._drawer_thumb_id, x, y, x + 4, y + thumb_h)
+            self.canvas.coords(self._drawer_thumb_id, x, y, x + 6, y + thumb_h)
         except tk.TclError:
             pass
+
+    def _set_drawer_scroll(self, new_scroll: float) -> None:
+        new = max(0, min(self._drawer_max_scroll, int(round(new_scroll))))
+        diff = new - self._drawer_scroll
+        if diff:
+            self.canvas.move("drawer", 0, -diff)
+            self._drawer_scroll = new
+            self._position_drawer_scrollbar()
+            self._update_back_top_buttons()
+
+    def _drawer_scrollbar_press(self, event: Any) -> None:
+        if self._drawer_thumb_id is None or self._drawer_max_scroll <= 0:
+            return
+        bbox = self.canvas.bbox(self._drawer_thumb_id)
+        if bbox is None:
+            return
+        self._hide_member_tooltip()
+        thumb_top, thumb_bottom = float(bbox[1]), float(bbox[3])
+        if thumb_top <= event.y <= thumb_bottom:
+            self._drawer_drag_offset = event.y - thumb_top
+        else:
+            self._drawer_drag_offset = (thumb_bottom - thumb_top) / 2.0
+        self._drawer_dragging = True
+        try:
+            self.canvas.itemconfigure(self._drawer_thumb_id, fill=self.theme.accent)
+            self.canvas.configure(cursor="sb_v_double_arrow")
+            self._canvas_cursor = "sb_v_double_arrow"
+        except tk.TclError:
+            pass
+        self._drawer_scrollbar_motion(event)
+
+    def _drawer_scrollbar_motion(self, event: Any) -> None:
+        if not self._drawer_dragging or self._drawer_thumb_id is None or self._drawer_max_scroll <= 0:
+            return
+        available = self._drawer_viewport_h
+        thumb_h = self._drawer_scroll_thumb_h()
+        travel = max(1.0, available - thumb_h)
+        top = max(0.0, min(travel, float(event.y) - self._drawer_drag_offset - self.topbar_h))
+        self._set_drawer_scroll(top / travel * self._drawer_max_scroll)
+
+    def _drawer_scrollbar_release(self, _event: Any = None) -> None:
+        self._drawer_dragging = False
+        if self._drawer_thumb_id is not None:
+            try:
+                self.canvas.itemconfigure(self._drawer_thumb_id, fill=self.theme.border_strong)
+            except tk.TclError:
+                pass
+        self._canvas_cursor = ""
+        try:
+            self.canvas.configure(cursor="")
+        except tk.TclError:
+            pass
+
+    def _drawer_scrollbar_enter(self, _event: Any = None) -> None:
+        if self._drawer_dragging or self._drawer_thumb_id is None:
+            return
+        try:
+            self.canvas.itemconfigure(self._drawer_thumb_id, fill=self.theme.dim)
+        except tk.TclError:
+            pass
+
+    def _drawer_scrollbar_leave(self, _event: Any = None) -> None:
+        if self._drawer_dragging or self._drawer_thumb_id is None:
+            return
+        try:
+            self.canvas.itemconfigure(self._drawer_thumb_id, fill=self.theme.border_strong)
+        except tk.TclError:
+            pass
+
+    def _on_canvas_drag(self, event: Any) -> None:
+        # 画布级拖动兜底：鼠标拖出滚动条/轨道范围后仍继续跟随。
+        if getattr(self, "_scroll_dragging", False):
+            self._grid_scrollbar_motion(event)
+        elif getattr(self, "_drawer_dragging", False):
+            self._drawer_scrollbar_motion(event)
+
+    def _on_canvas_release(self, event: Any) -> None:
+        if getattr(self, "_scroll_dragging", False):
+            self._grid_scrollbar_release(event)
+        if getattr(self, "_drawer_dragging", False):
+            self._drawer_scrollbar_release(event)
+
+    def _create_grid_scrollbar(self) -> None:
+        c, p = self.canvas, self.theme
+        self._scroll_thumb_id = None
+        self._grid_track_id = None
+        if self._grid_max_scroll <= 0:
+            return
+        x = self.drawer_x - 12
+        y1 = self.grid_top
+        y2 = self.grid_top + self._grid_viewport_h
+        self._grid_track_id = c.create_rectangle(x, y1, x + 10, y2, fill=p.bg, outline="", tags=("scrollbar_track",))
+        self._scroll_thumb_id = c.create_rectangle(x + 3, y1, x + 9, y1 + 40, fill=p.border_strong, outline="", tags=("scrollbar",))
+        c.tag_bind("scrollbar_track", "<Button-1>", self._grid_scrollbar_press)
+        c.tag_bind("scrollbar_track", "<B1-Motion>", self._grid_scrollbar_motion)
+        c.tag_bind("scrollbar_track", "<ButtonRelease-1>", self._grid_scrollbar_release)
+        c.tag_bind("scrollbar", "<Button-1>", self._grid_scrollbar_press)
+        c.tag_bind("scrollbar", "<B1-Motion>", self._grid_scrollbar_motion)
+        c.tag_bind("scrollbar", "<ButtonRelease-1>", self._grid_scrollbar_release)
+        c.tag_bind("scrollbar", "<Enter>", self._grid_scrollbar_enter)
+        c.tag_bind("scrollbar", "<Leave>", self._grid_scrollbar_leave)
+        self._position_scrollbar()
+
+    def _draw_back_top_button(self, tag: str, x2: float, y2: float) -> None:
+        c, p = self.canvas, self.theme
+        font = ui_font(10, "bold")
+        text = "↑ 回到顶部"
+        width = text_width(text, font) + 28
+        height = max(34.0, font_metrics(font).metrics("linespace") + 14.0)
+        x1, y1 = x2 - width, y2 - height
+        shape = rounded(c, x1, y1, x2, y2, height / 2, fill=p.panel, outline=p.border_strong, width=1, tags=(tag,))
+        c.create_text((x1 + x2) / 2, (y1 + y2) / 2, text=text, font=font, fill=p.accent_text, tags=(tag,))
+        c.tag_bind(tag, "<Button-1>", lambda _e, t=tag: self._back_to_top(t))
+        c.tag_bind(tag, "<Enter>", lambda _e, s=shape: (c.itemconfigure(s, fill=p.accent_dark, outline=p.accent), c.configure(cursor="hand2")))
+        c.tag_bind(tag, "<Leave>", lambda _e, s=shape: (c.itemconfigure(s, fill=p.panel, outline=p.border_strong), c.configure(cursor="")))
+
+    def _draw_back_top_buttons(self) -> None:
+        if self._grid_max_scroll > 0:
+            self._draw_back_top_button("back_top_grid", self.drawer_x - 22, self.viewport_bottom - 16)
+        if self._drawer_max_scroll > 0:
+            self._draw_back_top_button("back_top_drawer", self.width - 18, self.viewport_bottom - 16)
+        self._update_back_top_buttons()
+
+    def _update_back_top_buttons(self) -> None:
+        for tag, scrolled in (("back_top_grid", self._grid_scroll > 40), ("back_top_drawer", self._drawer_scroll > 40)):
+            try:
+                self.canvas.itemconfigure(tag, state="normal" if scrolled else "hidden")
+            except tk.TclError:
+                pass
+
+    def _back_to_top(self, tag: str) -> None:
+        self._hide_member_tooltip()
+        if tag == "back_top_grid":
+            self._set_grid_scroll(0)
+        elif tag == "back_top_drawer":
+            self._set_drawer_scroll(0)
 
     @staticmethod
     def _cursor_for_tags(tags: tuple[str, ...] | list[str]) -> str:
         values = set(tags)
         if "search_box" in values:
             return "xterm"
+        if values.intersection({"scrollbar", "scrollbar_track", "drawer_scrollbar", "drawer_scrollbar_track"}):
+            return "sb_v_double_arrow"
         prefixes = ("card_", "apply_", "nav_", "filter_", "author_card_", "setact_", "recent_", "fav_", "states_", "folder_", "export_", "scene_", "drawer_apply_", "drawer_delete_", "drawer_size", "drawer_lock", "fontpreset_")
-        exact = {"theme_toggle", "window_button", "sort_button", "drawer_close", "default_restore", "tech_toggle", "status_toggle", "clear_filters", "retry_scan", "font_dropdown"}
+        exact = {"theme_toggle", "window_button", "sort_button", "drawer_close", "default_restore", "tech_toggle", "status_toggle", "clear_filters", "retry_scan", "font_dropdown", "back_top_grid", "back_top_drawer"}
         if values.intersection(exact) or any(tag.startswith(prefixes) for tag in values):
             return "hand2"
         return ""
 
     def _on_canvas_motion(self, _event: Any) -> None:
+        if getattr(self, "_scroll_dragging", False) or getattr(self, "_drawer_dragging", False):
+            if self._canvas_cursor != "sb_v_double_arrow":
+                self._canvas_cursor = "sb_v_double_arrow"
+                self.canvas.configure(cursor="sb_v_double_arrow")
+            return
         want = self._cursor_for_tags(self.canvas.gettags("current"))
         if want != self._canvas_cursor:
             self._canvas_cursor = want
             self.canvas.configure(cursor=want)
 
     def _on_canvas_leave(self, _event: Any) -> None:
+        if getattr(self, "_scroll_dragging", False) or getattr(self, "_drawer_dragging", False):
+            return
         if self._canvas_cursor:
             self._canvas_cursor = ""
             self.canvas.configure(cursor="")
 
-    def _position_scrollbar(self) -> None:
-        if self._scroll_thumb_id is None or self._grid_max_scroll <= 0:
+    def _hide_member_tooltip(self) -> None:
+        tooltip = getattr(self, "_tooltip", None)
+        if tooltip is not None:
+            tooltip.hide()
+
+    def _member_hover(self, record: SchemeRecord, event: Any) -> None:
+        tooltip = getattr(self, "_tooltip", None)
+        if tooltip is None:
             return
-        available = self._grid_viewport_h
-        thumb_h = max(40, int(available * available / max(self._grid_content_h, available)))
-        travel = max(1, available - thumb_h)
-        y = self.grid_top + int((self._grid_scroll / self._grid_max_scroll) * travel)
-        x = self.drawer_x - 8
         try:
-            self.canvas.coords(self._scroll_thumb_id, x, y, x + 4, y + thumb_h)
-        except tk.TclError:
-            pass
+            x_root, y_root = int(event.x_root), int(event.y_root)
+        except (AttributeError, TypeError, ValueError):
+            return
+        tooltip.show(record, x_root, y_root, self.theme)
+
+    def _member_leave(self) -> None:
+        tooltip = getattr(self, "_tooltip", None)
+        if tooltip is not None:
+            tooltip.schedule_hide()
 
     def _on_configure(self, event: Any) -> None:
         if event.widget is not self.root:
@@ -2108,6 +2550,7 @@ class CursorAtlasApp:
 
     def _on_close(self) -> None:
         self._close_popup()
+        self._hide_member_tooltip()
         if self._instance_server is not None:
             try:
                 self._instance_server.close()
@@ -2459,6 +2902,7 @@ class CursorAtlasApp:
         self._selected_card_uid = card.uid
         self._selected_record_uid = record.uid
         self._selected_variant[card.uid] = record.uid
+        self._hide_member_tooltip()
         self._ensure_cover(record)
         self._close_popup()
         self._sync_detail_with_member(card, record)
@@ -3412,6 +3856,10 @@ class CursorAtlasApp:
         c.configure(bg=p.bg)
         self._photos.clear()
         self._scroll_thumb_id = None
+        self._grid_track_id = None
+        self._drawer_thumb_id = None
+        self._drawer_track_id = None
+        self._hide_member_tooltip()
         self._search_window_id = None
         self._stage_image_id = None
         self._cta_text_id = None
@@ -3430,6 +3878,7 @@ class CursorAtlasApp:
             self._draw_grid(report)
 
         self._draw_drawer(report)
+        self._draw_back_top_buttons()
         header_before = set(c.find_all())
         self._draw_topbar(report)
         for item in set(c.find_all()) - header_before:
@@ -3874,6 +4323,7 @@ class CursorAtlasApp:
             self._grid_scroll = 0
             self._grid_max_scroll = 0
             self._scroll_thumb_id = None
+            self._grid_track_id = None
             return
         cols, card_w, thumb_h, card_h, rows = self._grid_metrics(len(visible))
         self._grid_cols = cols
@@ -3888,11 +4338,7 @@ class CursorAtlasApp:
         for index, card in enumerate(visible):
             row, col = divmod(index, cols)
             self._draw_grid_item(card, start_x + col * (card_w + self.GAP), y0 + row * (card_h + self.GAP), card_w, thumb_h, card_h)
-        self._scroll_thumb_id = None
-        if self._grid_max_scroll > 0:
-            x = self.drawer_x - 8
-            self._scroll_thumb_id = c.create_rectangle(x, self.grid_top, x + 4, self.grid_top + 40, fill=p.border_strong, outline="", tags=("scrollbar",))
-            self._position_scrollbar()
+        self._create_grid_scrollbar()
 
     def _clear_search_filters(self) -> None:
         self._filter = "all"
@@ -3966,11 +4412,7 @@ class CursorAtlasApp:
             c.tag_bind(tag, "<Enter>", lambda _e, s=shape: (c.itemconfigure(s, fill=p.panel_hover, outline=p.accent), c.configure(cursor="hand2")))
             c.tag_bind(tag, "<Leave>", lambda _e, s=shape: (c.itemconfigure(s, fill=p.panel, outline=p.border), c.configure(cursor="")))
             y += card_h + 14
-        self._scroll_thumb_id = None
-        if max_scroll > 0:
-            x_bar = self.drawer_x - 8
-            self._scroll_thumb_id = c.create_rectangle(x_bar, self.grid_top, x_bar + 4, self.grid_top + 40, fill=p.border_strong, outline="", tags=("scrollbar",))
-            self._position_scrollbar()
+        self._create_grid_scrollbar()
 
     def _open_author(self, author: str) -> None:
         self._nav = "all"
@@ -4076,11 +4518,7 @@ class CursorAtlasApp:
             c.tag_bind(tag, "<Enter>", lambda _e, s=shape: (c.itemconfigure(s, fill=p.panel_hover, outline=p.accent_line), c.configure(cursor="hand2")))
             c.tag_bind(tag, "<Leave>", lambda _e, s=shape: (c.itemconfigure(s, fill=p.panel, outline=p.border), c.configure(cursor="")))
             y += act_h + 8
-        self._scroll_thumb_id = None
-        if max_scroll > 0:
-            x_bar = self.drawer_x - 8
-            self._scroll_thumb_id = c.create_rectangle(x_bar, self.grid_top, x_bar + 4, self.grid_top + 40, fill=p.border_strong, outline="", tags=("scrollbar",))
-            self._position_scrollbar()
+        self._create_grid_scrollbar()
 
     def _draw_statusbar(self, report: CatalogReport) -> None:
         c, p = self.canvas, self.theme
@@ -4158,6 +4596,7 @@ class CursorAtlasApp:
         c.create_rectangle(x0, y0, self.width, y1, fill=p.float, outline="")
         c.create_line(x0, y0, x0, y1, fill=p.border, width=1)
         self._drawer_thumb_id = None
+        self._drawer_track_id = None
         card = self._selected_card()
         record = self._selected_record()
         if card is None or record is None:
@@ -4183,8 +4622,16 @@ class CursorAtlasApp:
             self._drawer_scroll = self._drawer_max_scroll
             c.move("drawer", 0, shift)
         if self._drawer_max_scroll > 0:
+            tx = x0 + 2
+            self._drawer_track_id = c.create_rectangle(tx, y0, tx + 12, y1, fill=p.float, outline="", tags=("drawer_scrollbar_track",))
             xb = x0 + 5
-            self._drawer_thumb_id = c.create_rectangle(xb, y0 + 8, xb + 4, y0 + 48, fill=p.border_strong, outline="")
+            self._drawer_thumb_id = c.create_rectangle(xb, y0 + 8, xb + 6, y0 + 48, fill=p.border_strong, outline="", tags=("drawer_scrollbar",))
+            for tag in ("drawer_scrollbar_track", "drawer_scrollbar"):
+                c.tag_bind(tag, "<Button-1>", self._drawer_scrollbar_press)
+                c.tag_bind(tag, "<B1-Motion>", self._drawer_scrollbar_motion)
+                c.tag_bind(tag, "<ButtonRelease-1>", self._drawer_scrollbar_release)
+            c.tag_bind("drawer_scrollbar", "<Enter>", self._drawer_scrollbar_enter)
+            c.tag_bind("drawer_scrollbar", "<Leave>", self._drawer_scrollbar_leave)
             self._position_drawer_scrollbar()
 
     def _draw_empty_drawer(self, x0: float, y0: float, y1: float) -> None:
@@ -4286,6 +4733,7 @@ class CursorAtlasApp:
             bottom = draw_member_selector(
                 c, p, card, record, ix, y, sw, self._choose_member,
                 prefix="drawer_member", heading="切换版本 / 档位", tags=("drawer_member_selector",),
+                on_hover=self._member_hover, on_leave=self._member_leave,
             )
             if bottom > y:
                 for item in set(c.find_all()) - before_members:
@@ -4641,6 +5089,28 @@ class DetailWindow:
         self.window.bind("<Escape>", lambda _e: self.close())
         self.window.bind("<MouseWheel>", self._on_wheel)
         self.window.bind("<F11>", lambda _e: self.parent.focus_set())
+        self.window.bind("<B1-Motion>", self._on_detail_drag, add="+")
+        self.window.bind("<ButtonRelease-1>", self._on_detail_release, add="+")
+        self._d_view_first = 0.0
+        self._d_view_last = 1.0
+        self._d_scroll_drag = False
+        self._d_scroll_drag_offset = 0.0
+        self._d_top_hover = False
+        self._d_top_visible = False
+        self._tooltip = MemberTooltip(self.window)
+        self._scroll_canvas = tk.Canvas(self.window, width=14, highlightthickness=0, bd=0, bg=theme.bg)
+        self._scroll_canvas.place(relx=1.0, x=-18, y=0, width=14, relheight=1.0)
+        self._top_canvas = tk.Canvas(self.window, highlightthickness=0, bd=0, bg=theme.bg, cursor="hand2")
+        self.canvas.configure(yscrollcommand=self._on_detail_yscroll)
+        self._scroll_canvas.bind("<Button-1>", self._d_scroll_press)
+        self._scroll_canvas.bind("<B1-Motion>", self._d_scroll_motion)
+        self._scroll_canvas.bind("<ButtonRelease-1>", self._d_scroll_release)
+        self._scroll_canvas.bind("<Configure>", lambda _e: self._draw_d_scrollbar())
+        self._scroll_canvas.bind("<MouseWheel>", self._on_wheel)
+        self._top_canvas.bind("<Button-1>", lambda _e: self._scroll_to_top())
+        self._top_canvas.bind("<Enter>", lambda _e: self._set_detail_top_hover(True))
+        self._top_canvas.bind("<Leave>", lambda _e: self._set_detail_top_hover(False))
+        self._top_canvas.bind("<MouseWheel>", self._on_wheel)
         self._photos: list[ImageTk.PhotoImage] = []
         self._hero_photos: list[ImageTk.PhotoImage] = []
         self._hero_frames: list[Image.Image] = []
@@ -4753,6 +5223,9 @@ class DetailWindow:
         self.theme = theme
         self.window.configure(bg=theme.bg)
         self.canvas.configure(bg=theme.bg)
+        self._scroll_canvas.configure(bg=theme.bg)
+        self._top_canvas.configure(bg=theme.bg)
+        self._tooltip.hide()
         apply_titlebar(self.window, theme.dark)
         role = self._role_loaded or "Arrow"
         self._draw_page(self.record)
@@ -4762,6 +5235,7 @@ class DetailWindow:
         if theme is not None:
             self.theme = theme
         self._cancel_animation()
+        self._tooltip.hide()
         self.record = record
         self._role_cache.clear()
         self._role_loaded = None
@@ -4769,6 +5243,8 @@ class DetailWindow:
         self.window.title(f"{record.scheme_name} · 光标图鉴")
         self.window.configure(bg=self.theme.bg)
         self.canvas.configure(bg=self.theme.bg)
+        self._scroll_canvas.configure(bg=self.theme.bg)
+        self._top_canvas.configure(bg=self.theme.bg)
         self._position(self.parent.winfo_width(), self.parent.winfo_height())
         apply_titlebar(self.window, self.theme.dark)
         self._draw_page(record)
@@ -4776,6 +5252,7 @@ class DetailWindow:
 
     def close(self) -> None:
         self.flush_geometry()
+        self._tooltip.hide()
         self._alive = False
         self._cancel_animation()
         try:
@@ -4787,11 +5264,183 @@ class DetailWindow:
         except tk.TclError:
             pass
 
-    def _on_wheel(self, event: Any) -> None:
+    def _on_wheel(self, event: Any) -> str:
         try:
-            self.canvas.yview_scroll(int(-event.delta / 120), "units")
+            self._tooltip.hide()
+            units = int(-event.delta / 120)
+            if not units:
+                units = -1 if event.delta > 0 else 1
+            self.canvas.yview_scroll(units, "units")
+            self._refresh_detail_scroll_ui()
         except tk.TclError:
             pass
+        return "break"
+
+    def _on_detail_yscroll(self, first: Any, last: Any) -> None:
+        try:
+            self._d_view_first = float(first)
+            self._d_view_last = float(last)
+        except (TypeError, ValueError):
+            return
+        self._draw_d_scrollbar()
+        self._update_detail_back_top()
+
+    def _refresh_detail_scroll_ui(self) -> None:
+        if not self._alive:
+            return
+        try:
+            first, last = self.canvas.yview()
+            self._d_view_first = float(first)
+            self._d_view_last = float(last)
+            self._draw_d_scrollbar()
+            self._update_detail_back_top()
+        except tk.TclError:
+            pass
+
+    def _draw_d_scrollbar(self) -> None:
+        if not self._alive:
+            return
+        sc = getattr(self, "_scroll_canvas", None)
+        if sc is None:
+            return
+        try:
+            if not sc.winfo_exists():
+                return
+            height = max(1, sc.winfo_height())
+            width = max(1, sc.winfo_width())
+            sc.configure(bg=self.theme.bg)
+            sc.delete("all")
+            first, last = self._d_view_first, self._d_view_last
+            reachable = last - first
+            if reachable >= 0.999 or reachable <= 0.0:
+                return
+            thumb_h = max(32.0, min(float(height), reachable * float(height)))
+            top = max(0.0, min(float(height) - thumb_h, first * float(height)))
+            cx = width / 2.0
+            fill = self.theme.accent if self._d_scroll_drag else self.theme.border_strong
+            rounded(sc, cx - 3, top + 2, cx + 3, top + thumb_h - 2, 3, fill=fill, outline="")
+        except tk.TclError:
+            pass
+
+    def _d_scroll_press(self, event: Any) -> None:
+        if not self._alive:
+            return
+        self._tooltip.hide()
+        try:
+            height = max(1, self._scroll_canvas.winfo_height())
+            first, last = self.canvas.yview()
+            first = float(first)
+            reachable = max(0.05, float(last) - first)
+            thumb_h = max(32.0, min(float(height), reachable * float(height)))
+            top = max(0.0, min(float(height) - thumb_h, first * float(height)))
+            if top <= event.y <= top + thumb_h:
+                self._d_scroll_drag_offset = event.y - top
+            else:
+                self._d_scroll_drag_offset = thumb_h / 2.0
+            self._d_scroll_drag = True
+            self._d_scroll_motion(event)
+        except tk.TclError:
+            self._d_scroll_drag = False
+
+    def _d_scroll_motion(self, event: Any) -> None:
+        if not self._d_scroll_drag or not self._alive:
+            return
+        try:
+            height = max(1, self._scroll_canvas.winfo_height())
+            first, last = self.canvas.yview()
+            reachable = max(0.05, float(last) - float(first))
+            thumb_h = max(32.0, min(float(height), reachable * float(height)))
+            travel = max(1.0, float(height) - thumb_h)
+            new_top = max(0.0, min(travel, float(event.y) - self._d_scroll_drag_offset))
+            target = new_top / travel * max(0.0, 1.0 - reachable)
+            self.canvas.yview_moveto(max(0.0, min(1.0, target)))
+            self._refresh_detail_scroll_ui()
+        except tk.TclError:
+            pass
+
+    def _d_scroll_release(self, _event: Any = None) -> None:
+        self._d_scroll_drag = False
+        self._draw_d_scrollbar()
+
+    def _on_detail_drag(self, event: Any) -> None:
+        if getattr(self, "_d_scroll_drag", False):
+            self._d_scroll_motion(event)
+
+    def _on_detail_release(self, event: Any) -> None:
+        if getattr(self, "_d_scroll_drag", False):
+            self._d_scroll_release(event)
+
+    def _update_detail_back_top(self) -> None:
+        if not self._alive or self.record is None:
+            self._hide_detail_back_top()
+            return
+        first, last = self._d_view_first, self._d_view_last
+        reachable = last - first
+        should_show = first > 0.01 and reachable < 0.999
+        if not should_show:
+            self._hide_detail_back_top()
+            return
+        try:
+            if not self._top_canvas.winfo_exists():
+                return
+            font = ui_font(10, "bold")
+            text = "↑ 回到顶部"
+            width = int(text_width(text, font) + 28)
+            height = int(max(34.0, font_metrics(font).metrics("linespace") + 14.0))
+            self._top_canvas.configure(width=width, height=height, bg=self.theme.bg)
+            self._top_canvas.place(relx=1.0, rely=1.0, x=-30, y=-22, anchor="se", width=width, height=height)
+            tk.Misc.lift(self._top_canvas)
+            self._d_top_visible = True
+            self._draw_detail_back_top()
+        except tk.TclError:
+            self._d_top_visible = False
+
+    def _hide_detail_back_top(self) -> None:
+        if not getattr(self, "_d_top_visible", False):
+            return
+        self._d_top_visible = False
+        try:
+            self._top_canvas.place_forget()
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _draw_detail_back_top(self) -> None:
+        if not self._d_top_visible:
+            return
+        try:
+            top = self._top_canvas
+            width = max(60, int(top.cget("width")))
+            height = max(30, int(top.cget("height")))
+            top.delete("all")
+            p = self.theme
+            font = ui_font(10, "bold")
+            hover = self._d_top_hover
+            rounded(top, 0, 0, width, height, height / 2, fill=p.accent_dark if hover else p.panel, outline=p.accent if hover else p.border_strong, width=1)
+            top.create_text(width / 2, height / 2, text="↑ 回到顶部", font=font, fill=p.text if hover else p.accent_text)
+        except tk.TclError:
+            pass
+
+    def _set_detail_top_hover(self, hover: bool) -> None:
+        self._d_top_hover = hover
+        self._draw_detail_back_top()
+
+    def _scroll_to_top(self) -> None:
+        self._tooltip.hide()
+        try:
+            self.canvas.yview_moveto(0.0)
+        except tk.TclError:
+            return
+        self._refresh_detail_scroll_ui()
+
+    def _member_hover(self, record: SchemeRecord, event: Any) -> None:
+        try:
+            x_root, y_root = int(event.x_root), int(event.y_root)
+        except (AttributeError, TypeError, ValueError):
+            return
+        self._tooltip.show(record, x_root, y_root, self.theme)
+
+    def _member_leave(self) -> None:
+        self._tooltip.schedule_hide()
 
     def _cancel_animation(self) -> None:
         if self._anim_job is not None:
@@ -4804,7 +5453,10 @@ class DetailWindow:
     def _draw_page(self, record: SchemeRecord) -> None:
         c, p = self.canvas, self.theme
         self._cancel_animation()
+        self._tooltip.hide()
         c.configure(bg=p.bg)
+        self._scroll_canvas.configure(bg=p.bg)
+        self._top_canvas.configure(bg=p.bg)
         c.delete("all")
         self._photos.clear()
         self._hero_photos.clear()
@@ -4816,6 +5468,12 @@ class DetailWindow:
         y = self._draw_size_panel(record, y)
         self._draw_states(record, y)
         c.configure(scrollregion=(0, 0, self.width, self._content_bottom))
+        self._d_view_first, self._d_view_last = 0.0, 1.0
+        self._refresh_detail_scroll_ui()
+        try:
+            self.window.after_idle(self._refresh_detail_scroll_ui)
+        except tk.TclError:
+            pass
 
     def _draw_topbar(self, record: SchemeRecord) -> float:
         c, p = self.canvas, self.theme
@@ -4886,6 +5544,7 @@ class DetailWindow:
         bottom = draw_member_selector(
             c, p, card, record, inner_x1, y + 16.0, inner_w, self.app._choose_member,
             prefix="detail_member", heading="切换版本 / 档位", tags=("detail_member_selector",),
+            on_hover=self._member_hover, on_leave=self._member_leave,
         )
         if bottom <= y + 16.0:
             return y

@@ -8,7 +8,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from cursor_atlas import ui
-from cursor_atlas.models import CatalogReport, ROLE_ORDER, SchemeRecord, SchemeVariant, SkinCard, SourceRef
+from cursor_atlas.models import CatalogReport, CoverPreview, ROLE_ORDER, SchemeRecord, SchemeVariant, SkinCard, SourceRef
 
 
 def _record(uid: str, name: str, edition: str, ratio: str) -> SchemeRecord:
@@ -58,6 +58,29 @@ class PickMemberTest(unittest.TestCase):
         self.assertIs(ui.pick_card_member(card, m["pointer"], ratio="B"), m["animB"])
         self.assertIsNone(ui.pick_card_member(card, m["animB"], edition="unknown"))
         self.assertIsNone(ui.pick_card_member(card, m["animB"], ratio="E"))
+
+    def test_member_info_contains_full_tier_description(self) -> None:
+        _card, m = _multi_tier_card()
+        record = m["animA"]
+        record.cover = CoverPreview(image=None, source_file="Arrow.ani", frame_count=12, embedded_sizes=(32, 48, 64))
+        record.primary.roles = {"Arrow": "Demo/Arrow.ani"}
+        record.is_active = True
+        title, lines = ui.member_info_text(record)
+        self.assertIn("A 档 · 迷你", title)
+        self.assertIn("动态", title)
+        text = "\n".join([title, *lines])
+        for expected in (
+            "方案：Demo Animated A", "版本：动态", "档位：A 档（迷你）",
+            "内嵌尺寸：32–64 px", "12 帧 · 动态", "当前正在使用", "来源：",
+        ):
+            self.assertIn(expected, text)
+        record.is_active = False
+        record.cover = None
+        _title, lines = ui.member_info_text(record)
+        joined = "\n".join(lines)
+        self.assertIn("预览：暂不可用", joined)
+        self.assertIn("点击切换到该方案", joined)
+        self.assertIn("角色：1/17", joined)
 
 
 class MemberSelectorRenderTest(unittest.TestCase):
@@ -115,6 +138,28 @@ class MemberSelectorRenderTest(unittest.TestCase):
                             overlap = not (a[2] <= b[0] + 0.5 or b[2] <= a[0] + 0.5 or a[3] <= b[1] + 0.5 or b[3] <= a[1] + 0.5)
                             self.assertFalse(overlap, f"{percent}% @ {width}: 标签重叠 {a} {b}")
                     canvas.destroy()
+        finally:
+            ui.set_font_scale(1.0)
+
+    def test_selector_binds_hover_for_selected_and_unselected_chips(self) -> None:
+        import tkinter as tk
+
+        ui.set_font_scale(1.0)
+        try:
+            card, m = _multi_tier_card()
+            canvas = tk.Canvas(self.root, width=1400, height=900)
+            bottom = ui.draw_member_selector(
+                canvas, ui.THEMES["dark"], card, m["animB"], 24.0, 30.0, 520.0,
+                lambda *_: None, prefix="hov", heading="切换版本 / 档位",
+                on_hover=lambda *_: None, on_leave=lambda: None,
+            )
+            self.assertGreater(bottom, 30.0)
+            for tag in ("hov_ratio_animA", "hov_ratio_animB", "hov_edition_statB", "hov_edition_animB"):
+                self.assertTrue(canvas.tag_bind(tag, "<Enter>"), f"{tag} 缺少悬浮绑定")
+                self.assertTrue(canvas.tag_bind(tag, "<Leave>"), f"{tag} 缺少移出绑定")
+            self.assertTrue(canvas.tag_bind("hov_ratio_animA", "<Button-1>"))
+            self.assertFalse(canvas.tag_bind("hov_ratio_animB", "<Button-1>"))
+            canvas.destroy()
         finally:
             ui.set_font_scale(1.0)
 

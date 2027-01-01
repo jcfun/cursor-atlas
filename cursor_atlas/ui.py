@@ -295,6 +295,142 @@ def draw_cursor_mark(
     return canvas.create_polygon(points, fill=fill, outline="", tags=tags)
 
 
+# 作者多档位方案的 A–E 档含义（A 指针最小 / 角色最大，E 指针最大 / 角色最小）。
+TIER_HINTS: dict[str, str] = {"A": "迷你", "B": "小", "C": "标准", "D": "加大", "E": "特大"}
+_EDITION_ORDER_UI: tuple[str, ...] = ("animated", "static", "pointer_only", "unknown", "")
+
+
+def edition_label(edition: str) -> str:
+    return EDITION_LABELS.get(edition, edition or "作者方案")
+
+
+def pick_card_member(
+    card: SkinCard, current: SchemeRecord | None, *, edition: str | None = None, ratio: str | None = None,
+) -> SchemeRecord | None:
+    """在同一张卡片的多版本/多档位成员中，挑选与当前方案最接近的目标成员。"""
+    members = list(card.members) or [card.primary]
+    if not members:
+        return None
+    cur_edition = current.edition if current is not None else ""
+    cur_ratio = current.ratio if current is not None else ""
+    if edition is not None and ratio is None:
+        pool = [m for m in members if m.edition == edition]
+        if not pool:
+            return None
+        same = [m for m in pool if m.ratio == cur_ratio]
+        return same[0] if same else pool[0]
+    if ratio is not None and edition is None:
+        pool = [m for m in members if m.ratio == ratio]
+        if not pool:
+            return None
+        same = [m for m in pool if m.edition == cur_edition]
+        return same[0] if same else pool[0]
+    want_edition = edition if edition is not None else cur_edition
+    want_ratio = ratio if ratio is not None else cur_ratio
+    exact = [m for m in members if m.edition == want_edition and m.ratio == want_ratio]
+    if exact:
+        return exact[0]
+    same_edition = [m for m in members if m.edition == want_edition]
+    if same_edition:
+        same_ratio = [m for m in same_edition if m.ratio == want_ratio]
+        return same_ratio[0] if same_ratio else same_edition[0]
+    same_ratio = [m for m in members if m.ratio == want_ratio]
+    return same_ratio[0] if same_ratio else members[0]
+
+
+def draw_member_selector(
+    canvas: tk.Canvas, palette: Palette, card: SkinCard, current: SchemeRecord,
+    x: float, y: float, w: float, on_choose: Any,
+    *, prefix: str = "member", heading: str = "", tags: tuple[str, ...] = (),
+) -> float:
+    """绘制「版本 / 档位」切换标签，返回绘制后的底部 y；没有可切换项时原样返回 y。"""
+    members = list(card.members)
+    if len(members) < 2:
+        return y
+    editions = [key for key in _EDITION_ORDER_UI if any(m.edition == key for m in members)]
+    ratios = [letter for letter in "ABCDE" if any(m.ratio == letter for m in members)]
+    show_editions = len(editions) >= 2
+    show_ratios = len(ratios) >= 2
+    if not show_editions and not show_ratios:
+        return y
+    c, p = canvas, palette
+    head_font = ui_font(11, "bold")
+    group_font = ui_font(10)
+    chip_font = ui_font(10, "bold")
+    chip_ls = font_metrics(chip_font).metrics("linespace")
+    chip_h = max(28.0, chip_ls + 12.0)
+    head_ls = font_metrics(head_font).metrics("linespace")
+    group_w = max(text_width("版本", group_font), text_width("档位", group_font)) + 10.0
+    right = x + w
+    if heading:
+        c.create_text(
+            x, y, text=clip_text(heading, head_font, max(20, int(w))),
+            font=head_font, fill=p.dim, anchor="nw", tags=tags + ("member_heading",),
+        )
+        y += head_ls + 8.0
+    rows: list[tuple[str, list[tuple[str, SchemeRecord, bool, str]]]] = []
+    if show_editions:
+        chips: list[tuple[str, SchemeRecord, bool, str]] = []
+        for key in editions:
+            target = pick_card_member(card, current, edition=key)
+            if target is None:
+                continue
+            chips.append((edition_label(key), target, current.edition == key, f"{prefix}_edition_{target.uid}"))
+        if chips:
+            rows.append(("版本", chips))
+    if show_ratios:
+        chips = []
+        for letter in ratios:
+            target = pick_card_member(card, current, ratio=letter)
+            if target is None:
+                continue
+            hint = TIER_HINTS.get(letter, "")
+            label = f"{letter} 档" + (f" · {hint}" if hint else "")
+            chips.append((label, target, current.ratio == letter, f"{prefix}_ratio_{target.uid}"))
+        if chips:
+            rows.append(("档位", chips))
+    if not rows:
+        return y
+    for group, chips in rows:
+        chip_y = y
+        chip_x = x + group_w
+        c.create_text(
+            x, chip_y + chip_h / 2, text=group, font=group_font,
+            fill=p.faint, anchor="w", tags=tags + ("member_group",),
+        )
+        first_on_row = True
+        for label, target, selected, tag in chips:
+            cw = max(chip_h * 1.6, text_width(label, chip_font) + 22.0)
+            if chip_x + cw > right + 0.5 and not first_on_row:
+                chip_x = x + group_w
+                chip_y += chip_h + 6.0
+                first_on_row = True
+            if chip_x + cw > right + 0.5:
+                cw = max(24.0, right - chip_x)
+            fill = p.accent if selected else p.panel
+            outline = p.accent if selected else p.border
+            fg = p.on_accent if selected else p.dim
+            shape_tags = tags + (tag, "member_chip")
+            shape = rounded(
+                c, chip_x, chip_y, chip_x + cw, chip_y + chip_h, chip_h / 2,
+                fill=fill, outline=outline, width=1, tags=shape_tags,
+            )
+            c.create_text(
+                chip_x + cw / 2, chip_y + chip_h / 2,
+                text=clip_text(label, chip_font, max(8, int(cw - 14))),
+                font=chip_font, fill=fg, anchor="center",
+                tags=shape_tags + (("member_selected",) if selected else ()),
+            )
+            if not selected:
+                c.tag_bind(tag, "<Button-1>", lambda _e, cu=card.uid, ru=target.uid: on_choose(cu, ru))
+                c.tag_bind(tag, "<Enter>", lambda _e, s=shape: (c.itemconfigure(s, outline=p.accent_line), c.configure(cursor="hand2")))
+                c.tag_bind(tag, "<Leave>", lambda _e, s=shape, o=outline: (c.itemconfigure(s, outline=o), c.configure(cursor="")))
+            chip_x += cw + 7.0
+            first_on_row = False
+        y = chip_y + chip_h + 6.0
+    return y - 6.0
+
+
 def hex_rgb(value: str) -> tuple[int, int, int]:
     value = value.lstrip("#")
     return int(value[0:2], 16), int(value[2:4], 16), int(value[4:6], 16)
@@ -2272,6 +2408,13 @@ class CursorAtlasApp:
         if self.report is not None:
             self._render_report(self.report)
 
+    def _preferred_record(self, card: SkinCard) -> SchemeRecord:
+        """卡片默认成员：优先沿用用户上次选择的款式/档位，否则已应用成员或默认主方案。"""
+        saved = self._record_by_uid(self._selected_variant.get(card.uid))
+        if saved is not None and saved.uid in {m.uid for m in card.members}:
+            return saved
+        return card.active_member() or card.primary
+
     def _select_card(self, card_uid: str, record_uid: str | None = None) -> None:
         if self.report is None:
             return
@@ -2280,7 +2423,7 @@ class CursorAtlasApp:
             return
         record = self._record_by_uid(record_uid) if record_uid else None
         if record is None or record.uid not in {m.uid for m in card.members}:
-            record = card.active_member() or card.primary
+            record = self._preferred_record(card)
         changed = self._selected_card_uid != card.uid or self._selected_record_uid != record.uid
         self._selected_card_uid = card.uid
         self._selected_record_uid = record.uid
@@ -2294,6 +2437,44 @@ class CursorAtlasApp:
             self._cursor_size_preview = self._cursor_size
         self._close_popup()
         self._render_report(self.report)
+
+    def _choose_member(self, card_uid: str, record_uid: str) -> None:
+        """在卡片内部切换版本（动态/静态/纯指针）或档位（A–E），保持滚动位置。"""
+        if self.report is None:
+            return
+        card = self._card_by_uid(card_uid)
+        record = self._record_by_uid(record_uid)
+        if card is None or record is None or record.uid not in {m.uid for m in card.members}:
+            return
+        if self._selected_record_uid == record.uid and self._selected_card_uid == card.uid:
+            return
+        same_card = self._selected_card_uid == card.uid
+        if not same_card:
+            self._drawer_enter = True
+            self._tech_open = False
+            self._drawer_scroll = 0
+            self._drawer_max_scroll = 0
+            self._cursor_size = current_cursor_size()
+            self._cursor_size_preview = self._cursor_size
+        self._selected_card_uid = card.uid
+        self._selected_record_uid = record.uid
+        self._selected_variant[card.uid] = record.uid
+        self._ensure_cover(record)
+        self._close_popup()
+        self._sync_detail_with_member(card, record)
+        self._render_report(self.report)
+
+    def _sync_detail_with_member(self, card: SkinCard, record: SchemeRecord) -> None:
+        detail = self._detail
+        if detail is None or detail.record is None:
+            return
+        try:
+            if not detail.window.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        if detail.record.uid in {m.uid for m in card.members}:
+            detail.show_record(record, self.theme)
 
     def _clear_selection(self) -> None:
         self._selected_card_uid = None
@@ -2315,7 +2496,7 @@ class CursorAtlasApp:
     def _open_card_detail(self, card: SkinCard) -> None:
         record = self._record_by_uid(self._selected_variant.get(card.uid)) if self._selected_card_uid == card.uid else None
         if record is None or record.uid not in {m.uid for m in card.members}:
-            record = card.active_member() or card.primary
+            record = self._preferred_record(card)
         self.open_detail(record)
 
     def _right_click_card(self, _event: Any, card_uid: str) -> None:
@@ -2324,7 +2505,7 @@ class CursorAtlasApp:
         card = self._card_by_uid(card_uid)
         if card is None:
             return
-        record = card.active_member() or card.primary
+        record = self._preferred_record(card)
         self._select_card(card.uid, record.uid)
         self.open_detail(record)
 
@@ -3595,9 +3776,13 @@ class CursorAtlasApp:
 
     def _draw_grid_item(self, card: SkinCard, x: float, y: float, card_w: float, thumb_h: int, card_h: int) -> None:
         c, p = self.canvas, self.theme
-        record = card.primary
-        active = card.active_member() is not None
         selected = self._selected_card_uid == card.uid
+        record = card.primary
+        if selected:
+            chosen = self._record_by_uid(self._selected_variant.get(card.uid)) or self._record_by_uid(self._selected_record_uid)
+            if chosen is not None and chosen.uid in {m.uid for m in card.members}:
+                record = chosen
+        active = card.active_member() is not None
         uid = card.uid
         click_tag = f"card_{uid}"
         lift_tag = f"lift_{uid}"
@@ -4096,6 +4281,16 @@ class CursorAtlasApp:
             c.create_text(px + pw / 2, row_y + pill_h / 2, text=clip_text(label_, pill_font, int(sw - 16)), font=pill_font, fill=fg_, anchor="center")
             px += pw + 7
         y = row_y + pill_h + 10
+        if len(card.members) > 1:
+            before_members = set(c.find_all())
+            bottom = draw_member_selector(
+                c, p, card, record, ix, y, sw, self._choose_member,
+                prefix="drawer_member", heading="切换版本 / 档位", tags=("drawer_member_selector",),
+            )
+            if bottom > y:
+                for item in set(c.find_all()) - before_members:
+                    c.addtag_withtag("drawer_member_selector", item)
+                y = bottom + 12
         cover = record.cover
         version = edition
         if record.ratio:
@@ -4616,6 +4811,7 @@ class DetailWindow:
         self._tile_shapes.clear()
         c.yview_moveto(0)
         y = self._draw_topbar(record)
+        y = self._draw_member_selector(record, y)
         y = self._draw_hero(record, y)
         y = self._draw_size_panel(record, y)
         self._draw_states(record, y)
@@ -4673,6 +4869,31 @@ class DetailWindow:
         if avail > 30:
             c.create_text(title_x, top + row_h / 2, text=clip_text("方案详情", title_font, int(avail)), font=title_font, fill=p.dim, anchor="w")
         return top + row_h + 19
+
+    def _draw_member_selector(self, record: SchemeRecord, y: float) -> float:
+        card = None
+        if self.app.report is not None:
+            card = next(
+                (candidate for candidate in self.app.report.cards if any(m.uid == record.uid for m in candidate.members)),
+                None,
+            )
+        if card is None or len(card.members) < 2:
+            return y
+        c, p = self.canvas, self.theme
+        x1, x2 = 36.0, self.width - 36.0
+        inner_x1, inner_w = x1 + 22.0, x2 - x1 - 44.0
+        before = set(c.find_all())
+        bottom = draw_member_selector(
+            c, p, card, record, inner_x1, y + 16.0, inner_w, self.app._choose_member,
+            prefix="detail_member", heading="切换版本 / 档位", tags=("detail_member_selector",),
+        )
+        if bottom <= y + 16.0:
+            return y
+        new_ids = sorted(set(c.find_all()) - before)
+        panel = rounded(c, x1, y, x2, bottom + 16.0, 18, fill=p.panel, outline=p.border, width=1, tags=("detail_member_panel",))
+        if new_ids:
+            c.tag_lower(panel, min(new_ids))
+        return bottom + 16.0 + 16.0
 
     def _draw_hero(self, record: SchemeRecord, y1: float) -> float:
         c, p = self.canvas, self.theme

@@ -119,6 +119,17 @@ _LEGACY_FONT_PRESETS: dict[str, int] = {
 }
 _FONT_SCALE = 1.0
 _NAV_ICONS: tuple[str, ...] = ("▦", "◷", "◉", "★", "＋", "⚙")
+# 加载页副标题：空间不足时逐级换成更短的文案，避免被窗口裁掉。
+LOADING_HINTS: tuple[str, ...] = (
+    "识别当前方案  ·  解析 ZIP 声明  ·  提取默认首帧  ·  归并大中小档位",
+    "识别方案  ·  解析压缩包  ·  提取首帧  ·  归并档位",
+    "正在识别方案与预览",
+)
+# 加载页左上角标志里光标箭头的归一化顶点（相对图标外框的比例坐标）。
+LOADING_LOGO_GLYPH: tuple[tuple[float, float], ...] = (
+    (0.2143, 0.2619), (0.6667, 0.6905), (0.4286, 0.6905), (0.5714, 0.9524),
+    (0.4286, 1.0), (0.3095, 0.7381), (0.1905, 0.8571),
+)
 
 
 def snap_font_percent(value: float) -> int:
@@ -1182,6 +1193,13 @@ class CursorAtlasApp:
         self._resize_job: str | None = None
         self._poll_job: str | None = None
         self._loading_target = ""
+        self._loading_job: str | None = None
+        self._loading_started = 0.0
+        self._loading_tick_index = 0
+        self._loading_arc_id: int | None = None
+        self._loading_dots: list[int] = []
+        self._loading_timer_id: int | None = None
+        self._loading_timer_text = ""
         self._scan_roots: list[str] | None = None
         self._nav = "all"
         self._filter = "all"
@@ -1812,6 +1830,7 @@ class CursorAtlasApp:
         self._grid_scroll = 0
         self._photos.clear()
         self._loading_target = "  ·  ".join(self._scan_roots) if self._scan_roots else "自动发现当前方案与作者订阅素材"
+        self._loading_started = time.monotonic()
         self.canvas.configure(bg=self.theme.bg)
         self._draw_loading()
         roots = self._scan_roots
@@ -1890,7 +1909,8 @@ class CursorAtlasApp:
             self._update_dialog._close()
         self._cancel_stage()
         self._stop_spinner()
-        self._cancel_job("_drawer_slide_job")
+        self._cancel_drawer_slide()
+        self._stop_loading_animation()
         if self._detail is not None:
             try:
                 if self._detail.window.winfo_exists():
@@ -2920,31 +2940,149 @@ class CursorAtlasApp:
         self._render_report(self.report)
         self._sync_detail_window()
 
+    def _stop_loading_animation(self) -> None:
+        self._cancel_job("_loading_job")
+        self._loading_arc_id = None
+        self._loading_dots = []
+        self._loading_timer_id = None
+
+    def _loading_elapsed_text(self) -> str:
+        started = getattr(self, "_loading_started", 0.0) or 0.0
+        seconds = max(0, int(time.monotonic() - started)) if started > 0 else 0
+        if seconds < 60:
+            return f"已用时 {seconds} 秒"
+        return f"已用时 {seconds // 60} 分 {seconds % 60:02d} 秒"
+
+    def _loading_tick(self) -> None:
+        self._loading_job = None
+        try:
+            if not self.root.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        self._loading_tick_index = (self._loading_tick_index + 18) % 360
+        if self._loading_arc_id is not None:
+            try:
+                self.canvas.itemconfigure(self._loading_arc_id, start=(90 - self._loading_tick_index) % 360)
+            except tk.TclError:
+                pass
+        if self._loading_dots:
+            active = (self._loading_tick_index // 18) % len(self._loading_dots)
+            for index, item in enumerate(self._loading_dots):
+                try:
+                    self.canvas.itemconfigure(item, fill=self.theme.accent if index == active else self.theme.border_strong)
+                except tk.TclError:
+                    pass
+        if self._loading_timer_id is not None:
+            text = self._loading_elapsed_text()
+            if text != self._loading_timer_text:
+                self._loading_timer_text = text
+                try:
+                    self.canvas.itemconfigure(self._loading_timer_id, text=text)
+                except tk.TclError:
+                    pass
+        try:
+            self._loading_job = self.root.after(50, self._loading_tick)
+        except tk.TclError:
+            self._loading_job = None
+
+    def _fit_loading_hint(self, max_width: float, font: tuple[str, int, str]) -> str:
+        """按可用宽度挑选能完整显示的加载页副标题。"""
+        try:
+            for hint in LOADING_HINTS:
+                if text_width(hint, font) <= max_width:
+                    return hint
+            return clip_text(LOADING_HINTS[-1], font, int(max_width))
+        except tk.TclError:
+            return LOADING_HINTS[0]
+
     def _draw_loading(self) -> None:
+        self._stop_loading_animation()
+        if not getattr(self, "_loading_started", 0.0):
+            self._loading_started = time.monotonic()
         c, p = self.canvas, self.theme
         c.delete("all")
         c.configure(bg=p.bg)
-        x = 48
-        rounded(c, x, 34, x + 42, 76, 12, fill=p.accent, outline="")
-        c.create_polygon(x + 9, 45, x + 28, 63, x + 18, 63, x + 24, 74, x + 18, 76, x + 13, 65, x + 8, 70, fill=p.logo_ink, outline="")
-        c.create_text(x + 58, 54, text="光标图鉴", font=ui_font(25, "bold"), fill=p.text, anchor="w")
+        width = max(480, int(self.width))
+        height = max(360, int(self.height))
+
+        # 左上角品牌：图标外框随行高缩放，文字从外框右侧起排，二者始终留出间距。
+        brand_font = ui_font(25, "bold")
+        brand_ls = font_metrics(brand_font).metrics("linespace")
+        box = max(42.0, round(brand_ls * 1.08))
+        left = 48.0
+        box_top = 30.0
+        box_bottom = box_top + box
+        rounded(c, left, box_top, left + box, box_bottom, max(12.0, box * 0.28), fill=p.accent, outline="", tags=("loading_logo",))
+        points: list[float] = []
+        for fx, fy in LOADING_LOGO_GLYPH:
+            points.extend((left + fx * box, box_top + fy * box))
+        c.create_polygon(*points, fill=p.logo_ink, outline="", tags=("loading_logo",))
+        brand_gap = max(14.0, round(box * 0.34))
+        c.create_text(left + box + brand_gap, (box_top + box_bottom) / 2, text="光标图鉴", font=brand_font, fill=p.text, anchor="w", tags=("loading_brand",))
+
+        # 中部加载动画：转圈弧线 + 依次点亮的三颗圆点 + 每秒刷新的用时，
+        # 三者都用 root.after 驱动，扫描在后台线程进行时界面仍持续刷新。
         title_font = ui_font(22, "bold")
         sub_font = ui_font(12)
+        target_font = ui_font(11)
+        timer_font = ui_font(10)
         title_ls = font_metrics(title_font).metrics("linespace")
         sub_ls = font_metrics(sub_font).metrics("linespace")
-        cx, cy = self.width / 2, self.height * 0.38
-        c.create_oval(cx - 24, cy - title_ls / 2 - 34, cx + 24, cy - title_ls / 2 + 14, outline=p.accent, width=3)
-        c.create_text(cx, cy, text="正在整理皮肤图鉴…", font=title_font, fill=p.text, anchor="center")
-        sub_y = cy + title_ls / 2 + 14 + sub_ls / 2
-        c.create_text(cx, sub_y, text=clip_text("识别当前方案  ·  解析 ZIP 声明  ·  提取默认首帧  ·  归并大中小档位", sub_font, self.width - 120), font=sub_font, fill=p.dim, anchor="center")
-        target_font = ui_font(11)
         target_ls = font_metrics(target_font).metrics("linespace")
-        c.create_text(cx, sub_y + sub_ls / 2 + 14 + target_ls / 2, text=clip_text(self._loading_target, target_font, min(860, self.width - 120), middle=True), font=target_font, fill=p.faint, anchor="center")
-        dots_y = sub_y + sub_ls / 2 + 14 + target_ls + 24
-        for i in range(3):
-            c.create_oval(cx - 30 + i * 28, dots_y, cx - 20 + i * 28, dots_y + 10, fill=p.accent if i == 0 else p.border_strong, outline="")
+        timer_ls = font_metrics(timer_font).metrics("linespace")
+        spinner_d = max(48.0, min(116.0, round(title_ls * 1.35)))
+        stroke = max(3.0, round(spinner_d * 0.075))
+        dot_d = max(8.0, round(9.0 * _FONT_SCALE))
+        dot_gap = max(10.0, round(dot_d * 0.95))
+        gap_small = max(10.0, round(title_ls * 0.28))
+        gap_mid = max(16.0, round(title_ls * 0.42))
+        gap_large = max(20.0, round(title_ls * 0.52))
+        dots_w = dot_d * 3 + dot_gap * 2
+        total_h = spinner_d + gap_large + title_ls + gap_small + sub_ls + gap_small + target_ls + gap_mid + dot_d + gap_small + timer_ls
+        block_top = max(box_bottom + gap_large, round((height - total_h) * 0.46))
+        cx = width / 2
+        max_text_w = max(200.0, width - 140.0)
+
+        y = block_top
+        pad = stroke / 2 + 1
+        radius = spinner_d / 2 - pad
+        cy = y + spinner_d / 2
+        c.create_oval(cx - radius, cy - radius, cx + radius, cy + radius, outline=p.border_strong, width=stroke, tags=("loading_track",))
+        arc_id = c.create_arc(cx - radius, cy - radius, cx + radius, cy + radius, start=90, extent=110, style="arc", outline=p.accent, width=stroke, tags=("loading_spinner",))
+        y += spinner_d + gap_large
+
+        c.create_text(cx, y + title_ls / 2, text=clip_text("正在整理皮肤图鉴…", title_font, int(max_text_w), middle=True), font=title_font, fill=p.text, anchor="center", tags=("loading_title",))
+        y += title_ls + gap_small
+
+        c.create_text(cx, y + sub_ls / 2, text=self._fit_loading_hint(max_text_w, sub_font), font=sub_font, fill=p.dim, anchor="center", tags=("loading_hint",))
+        y += sub_ls + gap_small
+
+        c.create_text(cx, y + target_ls / 2, text=clip_text(self._loading_target, target_font, int(min(920.0, max_text_w)), middle=True), font=target_font, fill=p.faint, anchor="center", tags=("loading_target",))
+        y += target_ls + gap_mid
+
+        dot_ids: list[int] = []
+        dot_y = y + dot_d / 2
+        for index in range(3):
+            dx = cx - dots_w / 2 + index * (dot_d + dot_gap)
+            dot_ids.append(c.create_oval(dx, dot_y - dot_d / 2, dx + dot_d, dot_y + dot_d / 2, fill=p.accent if index == 0 else p.border_strong, outline="", tags=("loading_dots",)))
+        y += dot_d + gap_small
+
+        timer_text = self._loading_elapsed_text()
+        timer_id = c.create_text(cx, y + timer_ls / 2, text=timer_text, font=timer_font, fill=p.faint, anchor="center", tags=("loading_timer",))
+
+        self._loading_arc_id = arc_id
+        self._loading_dots = dot_ids
+        self._loading_timer_id = timer_id
+        self._loading_timer_text = timer_text
+        self._loading_tick_index = 0
+        try:
+            self._loading_job = self.root.after(50, self._loading_tick)
+        except tk.TclError:
+            self._loading_job = None
 
     def _render_error(self, error: BaseException) -> None:
+        self._stop_loading_animation()
         c, p = self.canvas, self.theme
         c.delete("all")
         c.configure(bg=p.bg)
@@ -3013,6 +3151,7 @@ class CursorAtlasApp:
         c, p = self.canvas, self.theme
         self._cancel_stage()
         self._cancel_drawer_slide()
+        self._stop_loading_animation()
         c.delete("all")
         c.configure(bg=p.bg)
         self._photos.clear()

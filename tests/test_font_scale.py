@@ -208,5 +208,115 @@ class SearchHintAndWindowGeometryTest(unittest.TestCase):
         self.assertEqual(ui.CursorAtlasApp._parse_saved_geometry(payload["detail_window"]), {**app._detail_geometry, "zoomed": False})
 
 
+class LoadingScreenLayoutTest(unittest.TestCase):
+    class _StubRoot:
+        def __init__(self) -> None:
+            self.jobs: dict[str, object] = {}
+            self._next = 0
+
+        def after(self, _ms: int, func: object) -> str:
+            self._next += 1
+            job = f"job{self._next}"
+            self.jobs[job] = func
+            return job
+
+        def after_cancel(self, job: str) -> None:
+            self.jobs.pop(job, None)
+
+        def winfo_exists(self) -> bool:
+            return True
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import tkinter as tk
+
+        try:
+            cls.tk_root = tk.Tk()
+            cls.tk_root.withdraw()
+        except tk.TclError as exc:  # 无显示环境下跳过界面度量测试
+            raise unittest.SkipTest(f"Tk 不可用：{exc}") from exc
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.tk_root.destroy()
+
+    def _app(self, width: int, height: int) -> "ui.CursorAtlasApp":
+        import tkinter as tk
+        import time as _time
+
+        app = object.__new__(ui.CursorAtlasApp)
+        app.root = self._StubRoot()
+        app.canvas = tk.Canvas(self.tk_root, width=width, height=height)
+        app.theme = ui.THEMES["dark"]
+        app.width = width
+        app.height = height
+        app._loading_target = r"D:\Files\Downloads\Quark\鼠标指针皮肤（订阅）"
+        app._loading_started = _time.monotonic() - 3.0
+        app._loading_job = None
+        app._loading_tick_index = 0
+        app._loading_arc_id = None
+        app._loading_dots = []
+        app._loading_timer_id = None
+        app._loading_timer_text = ""
+        return app
+
+    @staticmethod
+    def _bbox(canvas: "tk.Canvas", tag: str) -> tuple[int, int, int, int]:
+        box = canvas.bbox(tag)
+        assert box is not None, f"missing tag {tag}"
+        return box
+
+    def test_loading_blocks_do_not_overlap_at_any_font_scale(self) -> None:
+        try:
+            for percent in (90, 100, 150, 200, 250):
+                ui.set_font_scale(percent / 100.0)
+                for width, height in ((1180, 700), (1600, 1000)):
+                    app = self._app(width, height)
+                    app._draw_loading()
+                    c = app.canvas
+                    logo = self._bbox(c, "loading_logo")
+                    brand = self._bbox(c, "loading_brand")
+                    self.assertLessEqual(logo[2], brand[0], f"{percent}% @ {width}x{height}: 标志与标题重叠")
+                    order = ("loading_track", "loading_title", "loading_hint", "loading_target", "loading_dots", "loading_timer")
+                    boxes = [self._bbox(c, tag) for tag in order]
+                    for upper, lower in zip(boxes, boxes[1:]):
+                        self.assertLessEqual(upper[3], lower[1], f"{percent}% @ {width}x{height}: 加载页元素重叠 {order}")
+                    self.assertGreaterEqual(boxes[0][1], logo[3], f"{percent}% @ {width}x{height}: 加载动画压到品牌区")
+                    for box in boxes:
+                        self.assertGreaterEqual(box[0], 0)
+                        self.assertLessEqual(box[2], width, f"{percent}% @ {width}x{height}: 内容超出窗口宽度")
+                        self.assertLessEqual(box[3], height, f"{percent}% @ {width}x{height}: 内容超出窗口高度")
+                    self.assertEqual(len(app._loading_dots), 3)
+                    self.assertIsNotNone(app._loading_arc_id)
+                    app._stop_loading_animation()
+        finally:
+            ui.set_font_scale(1.0)
+
+    def test_loading_animation_moves_and_updates_elapsed_time(self) -> None:
+        import time as _time
+
+        self.addCleanup(ui.set_font_scale, 1.0)
+        ui.set_font_scale(2.5)
+        app = self._app(1180, 700)
+        app._draw_loading()
+        c = app.canvas
+        start_before = c.itemcget(app._loading_arc_id, "start")
+        dots_before = [c.itemcget(item, "fill") for item in app._loading_dots]
+        timer_before = c.itemcget(app._loading_timer_id, "text")
+        app._loading_started = _time.monotonic() - 65.2
+        app._loading_tick()
+        start_after = c.itemcget(app._loading_arc_id, "start")
+        dots_after = [c.itemcget(item, "fill") for item in app._loading_dots]
+        timer_after = c.itemcget(app._loading_timer_id, "text")
+        self.assertNotEqual(start_before, start_after)
+        self.assertNotEqual(dots_before, dots_after)
+        self.assertEqual(dots_after.count(ui.THEMES["dark"].accent), 1)
+        self.assertIn("1 分 05 秒", timer_after)
+        self.assertNotEqual(timer_before, timer_after)
+        self.assertIsNotNone(app._loading_job)
+        app._stop_loading_animation()
+        self.assertIsNone(app._loading_job)
+
+
 if __name__ == "__main__":
     unittest.main()
